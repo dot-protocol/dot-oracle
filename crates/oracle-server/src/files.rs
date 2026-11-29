@@ -193,7 +193,7 @@ pub fn part(s: &Store, id: &str, a: u64, b: u64) -> Result<Vec<u8>> {
         if a > b || b >= size {
             return Err(StoreError::Rejected(format!("bytes {a}-{b} are outside a file of {size} bytes")));
         }
-        let blob = c.blob_open(rusqlite::DatabaseName::Main, "files", "bytes", rowid, true)?;
+        let blob = c.blob_open(rusqlite::MAIN_DB, "files", "bytes", rowid, true)?;
         let mut buf = vec![0u8; (b - a + 1) as usize];
         blob.read_at_exact(&mut buf, a as usize).map_err(|e| StoreError::Internal(e.to_string()))?;
         Ok(buf)
