@@ -58,7 +58,7 @@ The same engine loaded with a real, year-old Oracle (79,573 observations, 163 ro
 | `POST /search`, one very common term | 110–135 ms |
 | import of all 79,573 observations | 32 s (re-import: 2.8 s, nothing duplicated) |
 | server memory (RSS) while serving it | **7 MB** |
-| `oracle` binary / `ox` binary | 3.8 MB / 2.6 MB |
+| `oracle` binary / `ox` binary (v0.1.0 release, Linux x86_64) | 16.3 MB / 7.7 MB |
 
 For comparison, the graph-database implementation this replaces served the same data with
 `/recent` at 30–900 ms and `/fold` at 60–500 ms, from a multi-gigabyte JVM plus a

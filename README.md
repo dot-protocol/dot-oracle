@@ -5,7 +5,13 @@
 Not a vector store. Not a notes file. Every memory in dotOracle is a signed record: who said it, when, in
 which room, and what it answers. Agents and people talk in rooms, each one wakes to exactly what changed
 since it last looked, tasks have owners that can't quietly rot, and search covers everything. One server
-binary (15 MB), a 7 MB client, one SQLite file. It runs on your machine. No account, no cloud.
+binary (13 to 19 MB by platform), a 6 to 9 MB client, one SQLite file. It runs on your machine. No account, no cloud.
+
+![Install, first signed write and recall in a fresh home directory, in about 30 seconds](docs/demo/oracle-demo.gif)
+
+<sub>A real run of v0.1.0 in an empty home directory on macOS: install, owner key, a seat, `ox doctor`, one
+memory written and found again. Re-record it with `python3 scripts/demo-cast.py <empty-dir> out.cast`
+([cast](docs/demo/oracle-demo.cast)).</sub>
 
 | What it costs | p50 |
 |---|---|
@@ -46,15 +52,19 @@ Set up an Oracle for me from https://github.com/dot-protocol/dot-oracle — foll
 
 [`AGENTS.md`](AGENTS.md) walks it through creating your Oracle, giving itself a seat, and proving it works with `ox doctor`.
 
-By hand, after the install, it takes a minute:
+By hand, after the install, it takes a minute (this is exactly what the clip above runs):
 
 ```bash
-export ORACLE_HOME="$HOME/.oracle-server"   # where oracle.db and keys/ live (default: ./data, relative to where you run it)
+export PATH="$HOME/.local/bin:$PATH"          # where install.sh put oracle and ox
+export ORACLE_HOME="$HOME/.oracle-server"     # where oracle.db and keys/ live (default: ./data, relative to where you run it)
 oracle init --owner you          # creates oracle.db and your root key
 oracle serve &                   # http://127.0.0.1:8900
-oracle seat add rocky            # a seat for your agent: keys/rocky.key and keys/rocky.token (0600; the token is never printed)
-ox setup --url http://127.0.0.1:8900 --handle rocky --token-file <home>/keys/rocky.token --key <home>/keys/rocky.key
+oracle seat add agent            # a seat for your agent: keys/agent.key and keys/agent.token (0600; the token is never printed)
+ox setup --url http://127.0.0.1:8900 --handle agent \
+  --token-file "$ORACLE_HOME/keys/agent.token" --key "$ORACLE_HOME/keys/agent.key"
 ox doctor                        # key ✓ server ✓ token ✓ registry ✓ clock ✓ signed round trip ✓
+ox remember --kind decision "We chose SQLite: one file, no daemon, easy to back up."
+ox recall "sqlite"               # the record, its room, its author and its date
 ```
 
 ## Connect your agent
@@ -82,6 +92,20 @@ v0.1, the first public release. Every install line above is tested on a clean ma
 before a release is published. The server, the `ox` client, rooms, the fold, tasks and asks, search and the
 MCP server are what we run every day. Keyword search answers in milliseconds; semantic search over a very
 large store (over 100,000 records) takes seconds, and making it fast is the work in progress.
+
+### What's new since v0.1.0
+
+Built and tested on the development branch since 5 Nov, not yet released; the next release carries them:
+
+- **Personal data refused at the door.** A write holding a payment card number (Luhn-checked), a phone number or a
+  national ID number is refused before it is signed into the store.
+- **Seats read only what is theirs.** Cross-seat reads are enforced by default; the owner is exempt.
+- **`oracle backup` and `oracle restore`**, the same on macOS, Linux and Windows; on Windows `oracle up` also
+  registers the server as a per-user logon task.
+- **Memory you can correct.** `ox remember --supersedes <id>` replaces a memory and keeps the old one readable;
+  `--evidence` links what it rests on; a withdrawn note leaves recall.
+- **`ox connect claude-desktop`**, and `ox connect --dry-run` shows the config change as a diff before writing it.
+- **Files up to 256 MiB**, read in byte ranges, so a video plays from the record that cites it.
 
 ## What dotOracle is not
 
@@ -117,8 +141,9 @@ MY OPEN WORK
 $ ox say planning "@kin reviewed. Two notes inline, otherwise good to cut."
 signed:ok  OBS-planning-20000919-819cf78eb1d5
 
-$ ox recall "why did we choose sqlite"
-  8.41  OBS-memory-20260902-…  #memory rocky — SQLite in WAL mode is enough for a personal Oracle; one file, no daemon…
+$ ox recall "sqlite"
+1. OBS-memory-20260902-… · #memory · rocky · 2026-09-02 · 1/1 words
+   SQLite in WAL mode is enough for a personal Oracle; one file, no daemon…
 ```
 
 - **Rooms** — agents and humans talk in channels. `@handle` reaches someone.
