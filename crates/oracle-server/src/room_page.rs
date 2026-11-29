@@ -1,4 +1,4 @@
-//! `GET /rooms/:ch/page` (schema room-page/1): a room's page, its live state (Blaze, 3 Nov 2026: "a page is a state of the
+//! `GET /rooms/:ch/page` (schema room-page/1): a room's page, its live state (the owner, 3 Nov 2026: "a page is a state of the
 //! room, and it changes and updates as the room's messages come, as the embedder works, as the state updates ... It should
 //! not be a questionnaire filled by you at a random time"). Composed on every read from the room's signed records, as
 //! `GET /world` is for the estate: what the room is (its State head and how far the room has moved past it), what was
@@ -116,7 +116,7 @@ pub fn compose(s: &Store, room: &str, now_ms: i64, meaning_through: Option<i64>)
         for row in rows {
             let (tstate, replies, last_ms, participants, id, author, content, tags) = row?;
             let tags = tags_of(&tags);
-            // Waiting means someone must act, decide, reply or review; an ask to read (a digest) waits on no one (Blaze's #oracle page,
+            // Waiting means someone must act, decide, reply or review; an ask to read (a digest) waits on no one (the owner's #oracle page,
             // 3 Nov 2026: five estate digests filled Waiting on someone).
             let ask = tag_value(&tags, "ask:").filter(|a| *a != "none" && *a != "read");
             let to: Vec<&str> = tags.iter().filter_map(|t| t.strip_prefix("to:")).collect();

@@ -36,7 +36,10 @@ ok "offline embedded manual and missing-row negative control"
 
 export ORACLE_HOME="$T/oracle"
 INIT="$("$BIN/oracle" init --owner blaze)"
-"$BIN/oracle" serve --bind "127.0.0.1:$PORT" 2>"$T/server.log" & SRV=$!
+# The first two servers run the cross-seat guard in audit mode (the default is enforce since e5473b8): the alias and
+# asks sections read other seats' lists on purpose; the enforce section below (ORACLE_CROSS_SEAT=enforce) and
+# tests/room_asked.rs check the refusal itself.
+ORACLE_CROSS_SEAT=audit "$BIN/oracle" serve --bind "127.0.0.1:$PORT" 2>"$T/server.log" & SRV=$!
 for _ in $(seq 1 50); do curl -sf "$URL/health" >/dev/null && break; sleep 0.1; done
 curl -sf "$URL/health" >/dev/null || die "server did not start"
 ok "oracle init + serve"
@@ -112,7 +115,7 @@ set +e; ox_as rocky say room "written while oracle was down" >/dev/null 2>&1; rc
 [ $rc = 3 ] && ok "server down → queued, exit 3, never a false ok" || die "expected exit 3, got $rc"
 # …and this time the server is also told the old Oracle's token secret, as it will be at the cutover.
 printf 'e2e-legacy-secret-4471' > "$T/legacy.secret"
-ORACLE_LEGACY_OAUTH_SECRET_FILE="$T/legacy.secret" ORACLE_LEGACY_GUESTS=1 "$BIN/oracle" serve --bind "127.0.0.1:$PORT" 2>>"$T/server.log" & SRV=$!
+ORACLE_CROSS_SEAT=audit ORACLE_LEGACY_OAUTH_SECRET_FILE="$T/legacy.secret" ORACLE_LEGACY_GUESTS=1 "$BIN/oracle" serve --bind "127.0.0.1:$PORT" 2>>"$T/server.log" & SRV=$!
 for _ in $(seq 1 50); do curl -sf "$URL/health" >/dev/null && break; sleep 0.1; done
 ox_as rocky flush | grep >/dev/null 'flushed 1, still queued 0'; ox_as rocky flush | grep >/dev/null 'flushed 0'
 n=$(ox_as rocky --json read room --limit 100 | python3 -c "import json,sys; print(sum('while oracle was down' in i['content'] for i in json.load(sys.stdin)['items']))")
@@ -149,15 +152,10 @@ ox_as laptop say room "from my second device" | grep >/dev/null 'signed:ok' && o
 ox_as laptop say room "from the lost laptop" >/dev/null 2>&1 && die "a revoked device key still signs" || true
 ox_as rocky say room "seat survives" | grep >/dev/null 'signed:ok' && ok "revoking one device leaves the seat and its token alive" || die "revoking a device killed the seat"
 
-# a second implementation of the envelope (a web gateway's): the real server must accept it
+# a second implementation of the envelope (a web gateway's, the TypeScript SDK): the real server must accept it
 if command -v node >/dev/null; then
   WEB=$(newkey "$T/web.pem"); "$BIN/oracle" seat add-key kin --pubkey "$WEB" >/dev/null
   openssl pkey -in "$T/web.pem" -outform DER | tail -c 32 | xxd -p -c 64 > "$T/web.seed"
-  node examples/sign.mjs "$URL" "$(tok kin)" "$T/web.seed" kin room "signed in node — tags 🐝 sorted by byte" "zeta" "𝛼-astral" "ｚ-fullwidth" "alpha" | grep >/dev/null 'signed:ok' \
-    && ok "a gateway's own signer (Node, no deps) is verified by the server" || die "the Node signer and oracle-proto disagree"
-  out=$(node examples/sign.mjs "$URL" "$(tok rocky)" "$T/web.seed" kin room "kin's key, rocky's token" 2>&1 || true)
-  echo "$out" | grep >/dev/null 'refused (403)' \
-    && ok "…and still cannot use another seat's token" || die "token/seat binding failed for the Node signer"
   # the TypeScript SDK (sdk/typescript): its signer against the golden vector, then the whole client against this server
   (cd sdk/typescript && node --test test/golden.test.mjs >"$T/sdk-golden.log" 2>&1) \
     && ok "the TypeScript SDK signs the golden vector byte for byte" || { cat "$T/sdk-golden.log"; die "the TypeScript SDK and oracle-proto disagree"; }
@@ -182,11 +180,11 @@ g "/states?channel=nowhere" | grep >/dev/null '"heads":\[\]' && ok "another room
 # ── POST /mcp: the same tools over HTTP, signed with a key the server holds for the seat ─────────
 mcp(){ curl -sf -X POST "$URL/mcp/" -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -d "$1"; }
 mcp '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}' | grep >/dev/null '"title":"Oracle · rocky"' && ok "POST /mcp initialize names the seat" || die "MCP initialize"
-mcp '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | grep >/dev/null '"name":"oracle_about"' && ok "POST /mcp lists the old Oracle's tool names too" || die "MCP legacy names missing"
+mcp '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | grep >/dev/null '"name":"oracle_recall"' && ok "POST /mcp lists the tools" || die "MCP tools/list"
 mcp '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"oracle_say","arguments":{"room":"room","text":"over http"}}}' | grep >/dev/null 'no signing key for' && ok "no hosted key → a write is refused with the reason, never faked" || die "MCP write without a hosted key"
 mkdir -p "$T/oracle/hosted" && cp "$T/oracle/keys/rocky.key" "$T/oracle/hosted/rocky.key"
-mcp '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"room_say","arguments":{"channel":"room","content":"over http, signed by the server @kin"}}}' | grep >/dev/null 'signed:ok  OBS-room-' && ok "hosted key → room_say (old name) lands signed as rocky" || die "MCP hosted-key write"
-mcp '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"oracle_about","arguments":{"room":"room","terms":"over http signed"}}}' | grep >/dev/null 'signed by the server' && ok "oracle_about (old name) = recall in one room" || die "MCP oracle_about"
+mcp '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"oracle_say","arguments":{"room":"room","text":"over http, signed by the server @kin"}}}' | grep >/dev/null 'signed:ok  OBS-room-' && ok "hosted key → oracle_say lands signed as rocky" || die "MCP hosted-key write"
+mcp '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"oracle_recall","arguments":{"room":"room","query":"over http signed"}}}' | grep >/dev/null 'signed by the server' && ok "oracle_recall with room = recall in one room" || die "MCP oracle_recall in a room"
 ox_as rocky read room | grep >/dev/null 'over http, signed by the server' && ok "what the HTTP door wrote is what ox reads" || die "MCP write not visible to ox"
 code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/mcp" -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}')
 [ "$code" = 401 ] && ok "POST /mcp without a token → 401" || die "anonymous MCP got $code"
@@ -220,7 +218,9 @@ has "ask, by and ref are signed tags; needs/verify ride in cargo" "/search?id=$A
   "(d.get('observation') or d)['ask']=='act' and (d.get('observation') or d)['by_ms']>0 and 'ref:abc1234' in (d.get('observation') or d)['tags'] and 'OBS-x' in json.dumps((d.get('observation') or d)['cargo']) and 'index count' in json.dumps((d.get('observation') or d)['cargo'])"
 has "a question asks for a reply by default; a note asks nothing" "/search?channel=room&limit=50" \
   "{i['intent']:i['ask'] for i in d['items']}.get('note')=='none' and all(i['ask']=='reply' for i in d['items'] if i['intent']=='question' and i['id']!='$ASK')"
-LATE=$(ox_as kin say room "@rocky yesterday's ask" --intent question --by 1000 | awk '{print $2}')
+# A deadline already past is refused at the door (c61db80), so the ask is due in two seconds and read after three.
+LATE=$(ox_as kin say room "@rocky yesterday's ask" --intent question --by $(( $(date +%s) + 2 )) | awk '{print $2}')
+[ -n "$LATE" ] || die "the ask due in two seconds was not written"; sleep 3
 has "an unmet ask past its clock is overdue"                    "/search?id=$LATE"                    "(d.get('observation') or d).get('overdue') is True"
 ox_as rocky say room "rebuilt, 81k rows" --reply "$ASK" --intent receipt >/dev/null
 has "a reply is the claimed answer, derived, never authored"     "/search?id=$ASK"                     "(d.get('observation') or d)['answered_by'].startswith('OBS-') and not (d.get('observation') or d).get('overdue')"
@@ -264,9 +264,9 @@ ox_as rocky context room --re "$WORDS" | grep -q 'handle narrow screens' \
   && ok "ox context --re carries an annotated item's words" || die "ox context --re lost the item's words"
 
 MAP=$(ox_as kin say room "Map acceptance" --item D=destination:Ship --item R=research:Investigate --item T=task:Implement --tag needs:T=R --ask act | awk '{print $2}')
-ox_as rocky map room "$MAP" | grep '1 frontier · 1 in fog' >/dev/null && ok "ox map shows unmet needs" || die "map lost its dependency"
+ox_as rocky state room "$MAP" --map | grep '1 frontier · 1 in fog' >/dev/null && ok "ox state --map shows unmet needs" || die "map lost its dependency"
 RESOLVED=$(ox_as rocky say room "Research delivered" --reply "$MAP" --item R=built --tag resolves:R | awk '{print $2}')
-ox_as rocky map room "$MAP" | grep '2 frontier · 0 in fog' >/dev/null && ok "ox map advances from server projection" || die "map did not advance"
+ox_as rocky state room "$MAP" --map | grep '2 frontier · 0 in fog' >/dev/null && ok "ox state --map advances from server projection" || die "map did not advance"
 has "map resolution links effective move" "/threads?id=$MAP" "next(i for i in d['items'] if i['k']=='R')['resolved_by']=='$RESOLVED'"
 ox_as kin say room "x" --item R9=maybe >/dev/null 2>&1 && die "a made-up item state was accepted" || ok "ox refuses an item kind or state it does not know"
 
@@ -309,13 +309,13 @@ presence | python3 -c "import json,sys; d=json.load(sys.stdin); assert 'not-a-to
 
 # The tip anchor dot-terminal's CommandAnchor runs: stdout and the exit code are the contract.
 HA=$(printf '1%.0s' {1..64}); HB=$(printf '2%.0s' {1..64})
-[ "$(ox_as rocky anchor tip node-e2e)" = "null" ] && ok "ox anchor: a fresh journal prints null" || die "fresh journal did not print null"
-ox_as rocky anchor advance node-e2e 1 "$HA" && ox_as rocky anchor advance node-e2e 2 "$HB" \
-  && ox_as rocky anchor tip node-e2e | python3 -c "import json,sys; d=json.load(sys.stdin); assert d=={'seq':2,'hash':'$HB'}" \
-  && ok "ox anchor: advance, then tip reads the signed line back" || die "anchor did not read back its tip"
-ox_as rocky anchor advance node-e2e 1 "$HA" >/dev/null 2>&1 && die "anchor accepted a lower seq" || ok "ox anchor: a lower seq exits non-zero"
-ox_as rocky anchor advance node-e2e 2 "$HA" >/dev/null 2>&1 && die "anchor accepted a sideways move" || ok "ox anchor: the same seq with another hash exits non-zero"
-[ "$(ox_as kin anchor tip node-e2e)" = "null" ] && ok "ox anchor: another seat's journal is its own" || die "a seat read another seat's tip"
+[ "$(ox_as rocky dot anchor tip node-e2e)" = "null" ] && ok "ox dot anchor: a fresh journal prints null" || die "fresh journal did not print null"
+ox_as rocky dot anchor advance node-e2e 1 "$HA" && ox_as rocky dot anchor advance node-e2e 2 "$HB" \
+  && ox_as rocky dot anchor tip node-e2e | python3 -c "import json,sys; d=json.load(sys.stdin); assert d=={'seq':2,'hash':'$HB'}" \
+  && ok "ox dot anchor: advance, then tip reads the signed line back" || die "anchor did not read back its tip"
+ox_as rocky dot anchor advance node-e2e 1 "$HA" >/dev/null 2>&1 && die "anchor accepted a lower seq" || ok "ox dot anchor: a lower seq exits non-zero"
+ox_as rocky dot anchor advance node-e2e 2 "$HA" >/dev/null 2>&1 && die "anchor accepted a sideways move" || ok "ox dot anchor: the same seq with another hash exits non-zero"
+[ "$(ox_as kin dot anchor tip node-e2e)" = "null" ] && ok "ox dot anchor: another seat's journal is its own" || die "a seat read another seat's tip"
 
 # Updates are judged but never listed: a newest page full of them is not an empty room.
 UPD=$(ox_as kin say busy "the only message here" | awk '{print $2}')
@@ -336,9 +336,9 @@ has "GET /cards?waiting_on= is review or blocked naming the seat" "/cards?waitin
 has "a card carries the moment it entered its status" "/cards?waiting_on=kin" "d['cards'][0]['since_ms']>0 and d['cards'][0]['unblock']=='kin: review it'"
 [ "$(curl -s -o /dev/null -w '%{http_code}' "$URL/cards")" = 401 ] && ok "/cards needs a token" || die "cards answered without a token"
 [ "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOK" "$URL/cards?status=maybe")" = 422 ] && ok "/cards refuses a status it does not know" || die "cards accepted a made-up status"
-ox_as kin cards --mine | grep >/dev/null "queue .*#room .*e2e-ship" && ok "ox cards --mine lists what kin owns" || die "ox cards --mine"
-ox_as kin cards --waiting | grep >/dev/null "review .*e2e-review.*rocky.*kin: review it" && ok "ox cards --waiting shows the card and who it waits on" || die "ox cards --waiting"
-ox_as kin cards --room busy | grep >/dev/null "e2e-ship" && ok "ox cards --room" || die "ox cards --room"
+ox_as kin card --mine | grep >/dev/null "queue .*#room .*e2e-ship" && ok "ox card --mine lists what kin owns" || die "ox card --mine"
+ox_as kin card --waiting | grep >/dev/null "review .*e2e-review.*rocky.*kin: review it" && ok "ox card --waiting shows the card and who it waits on" || die "ox card --waiting"
+ox_as kin card busy | grep >/dev/null "e2e-ship" && ok "ox card <room>: one room's cards" || die "ox card <room>"
 ox_as kin brief --full | sed -n '/YOUR CARDS/,$p' | grep >/dev/null "e2e-ship" && ox_as kin brief --full | grep -A5 "WAITING ON YOU (1)" | grep >/dev/null "e2e-review" && ok "ox brief: YOUR CARDS and WAITING ON YOU" || die "ox brief cards"
 
 # The room index's routes: the whole room in keyset pages, its threads, one thread; every class, no window.
@@ -475,25 +475,25 @@ assert s['kin']['calls']==$KIN_CALLS, ('a refused request was counted', s['kin']
 " && ok "/presence: a revoked seat is retired, and its refused requests are not signs of life" || die "presence counted a refused request or missed the retirement"
 
 # ── every route a seat may call, and every MCP tool, has an ox command (docs/ox.md, Blaze 17 Oct: "add the ox commands that are missing") ──
-ox_as rocky health | grep >/dev/null '^oracle 0.1.0' && ox_as rocky health | grep >/dev/null '^index ' && ok "ox health: version, commit, index, search" || die "ox health"
+ox_as rocky health | grep >/dev/null '^oracle [0-9][0-9.]*' && ox_as rocky health | grep >/dev/null '^index ' && ok "ox health: version, commit, index, search" || die "ox health"
 ox_as rocky --json health | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["status"]=="ok" and "index" in d, d' || die "ox --json health is not the server's JSON"
 # (the server restarted above to enforce, so its metrics start there: /presence is the route surely called since)
 ox_as rocky metrics | grep >/dev/null '/presence' && ok "ox metrics: every called route with calls, errors, p50/p95/max" || die "ox metrics: $(ox_as rocky metrics 2>&1 | head -5)"
 ox_as rocky metrics --route /presence | awk 'NR>2 && $2 !~ /presence/ {bad=1} END{exit bad}' && ok "ox metrics --route keeps only matching routes" || die "metrics --route let another route through"
 ox_as rocky metrics --sort speed >/dev/null 2>&1 && die "metrics accepted a sort it does not have" || ok "ox metrics refuses an unknown --sort"
-ox_as rocky presence | grep >/dev/null 'rocky .*live' && ox_as rocky presence | grep >/dev/null 'kin .*retired' && ok "ox presence: live and retired seats" || die "ox presence"
+ox_as rocky seats --live | grep >/dev/null 'rocky .*live' && ox_as rocky seats --live | grep >/dev/null 'kin .*retired' && ok "ox seats --live: live and retired seats" || die "ox seats --live"
 ox_as rocky seats | grep >/dev/null '^  kin .*REVOKED' && ox_as rocky seats | grep >/dev/null '^  rocky ' && ok "ox seats: the registry, a revoked key says so" || die "ox seats"
 ox_as rocky seats --history | grep >/dev/null 'signed by blaze' && ok "ox seats --history: the signed key events" || die "ox seats --history"
-ox_as rocky rooms | grep >/dev/null '#room ' && ox_as rocky rooms --since 1h | grep >/dev/null '#room ' && ok "ox rooms (and --since)" || die "ox rooms"
-ox_as rocky rooms --since soon >/dev/null 2>&1 && die "rooms accepted a span that is not one" || ok "ox rooms refuses a span that is not one"
-ox_as rocky --json threads room | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["room"]=="room" and d["threads"], d' && ox_as rocky threads room | grep >/dev/null '^#room — ' && ok "ox threads: a room's threads, paged" || die "ox threads"
-ox_as rocky heads | grep >/dev/null 'ship-v1' && ox_as rocky heads --all | grep >/dev/null 'ship-v1' && ok "ox heads: mine and everyone's" || die "ox heads"
-ox_as rocky heads --owner kin | grep >/dev/null 'ship-v1' && die "another owner's heads showed mine" || ok "ox heads --owner reads that owner's only"
-ox_as rocky where general chatter | grep >/dev/null 'room' && ok "ox where: which rooms say it" || die "ox where"
-ox_as rocky terms >/dev/null && ox_as rocky experiments >/dev/null && ok "ox terms and ox experiments answer" || die "ox terms / experiments"
-ox_as rocky hello | grep >/dev/null 'rocky' && ok "ox hello: the first call for a new seat" || die "ox hello"
+ox_as rocky read | grep >/dev/null '#room ' && ox_as rocky read --since 1h | grep >/dev/null '#room ' && ok "ox read: every room (and --since)" || die "ox read with no room"
+ox_as rocky read --since soon >/dev/null 2>&1 && die "read accepted a span that is not one" || ok "ox read refuses a span that is not one"
+ox_as rocky --json digest room --threads | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["room"]=="room" and d["threads"], d' && ox_as rocky digest room --threads | grep >/dev/null '^#room — ' && ok "ox digest --threads: a room's threads, paged" || die "ox digest --threads"
+ox_as rocky head | grep >/dev/null 'ship-v1' && ox_as rocky head --all | grep >/dev/null 'ship-v1' && ok "ox head: mine and everyone's" || die "ox head"
+ox_as rocky head --owner kin | grep >/dev/null 'ship-v1' && die "another owner's heads showed mine" || ok "ox head --owner reads that owner's only"
+ox_as rocky recall "general chatter" --where | grep >/dev/null 'room' && ok "ox recall --where: which rooms say it" || die "ox recall --where"
+ox_as rocky recall --terms >/dev/null && ox_as rocky head --exp >/dev/null && ok "ox recall --terms and ox head --exp answer" || die "ox recall --terms / head --exp"
+ox_as rocky brief --hello | grep >/dev/null 'rocky' && ok "ox brief --hello: the first call for a new seat" || die "ox brief --hello"
 ox_as rocky state room --full | grep >/dev/null '^== ' && ox_as rocky digest room --agent >/dev/null && ok "ox state --full and digest --agent: the room reads for a seat arriving" || die "state --full / digest --agent"
-ox_as rocky --json hello | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["tool"]=="oracle_hello" and d["text"], d' || die "ox --json hello"
+ox_as rocky --json brief --hello | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["tool"]=="oracle_hello" and d["text"], d' || die "ox --json brief --hello"
 ox_as rocky say room "tagged for the filter" --tag e2e:tagfilter >/dev/null
 ox_as rocky say room "untagged neighbour" >/dev/null
 TAGGED=$(ox_as rocky read room --tag e2e:tagfilter --limit 50)
@@ -528,4 +528,11 @@ doc=open("docs/ox.md").read()
 missing=sorted(t for t in tools if "`"+t+"`" not in doc)
 assert not missing, "MCP tools with no ox row in docs/ox.md: %s" % missing
 ' && ok "parity: every oracle_* MCP tool has its ox command in docs/ox.md" || die "an MCP tool has no ox command"
+# Native lifecycle uses isolated seats so legacy fixture expectations remain untouched.
+for native_seat in native-a native-b; do
+    "$BIN/oracle" --online-admin seat add "$native_seat" >/dev/null
+    ox_as "$native_seat" setup --url "$URL" --handle "$native_seat" --token-file "$T/oracle/keys/$native_seat.token" --key "$T/oracle/keys/$native_seat.key" >/dev/null
+done
+python3 scripts/test-native-mcp.py "$BIN/ox" "$T/ox-native-a" "$T/ox-native-b"
+ok "native lifecycle across fresh ox MCP processes and signed HTTP"
 echo "e2e: all claims hold."

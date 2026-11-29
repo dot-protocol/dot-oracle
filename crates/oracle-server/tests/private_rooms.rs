@@ -108,6 +108,44 @@ fn a_private_room_is_closed_to_every_non_member_and_open_to_its_members() {
 }
 
 #[test]
+fn the_fold_never_names_a_private_room_to_a_non_member() {
+    // S3 (15 Nov teardown): /fold built `pending` and `next_marks` from every room's head, and the scrub drops objects, not
+    // map keys, so a non-member learned the private room's name and how many messages it had waiting.
+    let s = start();
+    private(&s.store, "blaze", json!({"imran": ["imran", "tara", "blaze"]}), 20).unwrap();
+    let at = now_ms();
+    write(&s.store, "imran", "tara", "a private line for the members", &[], at).unwrap();
+    write(&s.store, "rocky", "tara", "a public line rocky may read", &[], at + 1).unwrap();
+    let fold = |t: &str| -> Value { serde_json::from_str(&s.get(t, "/fold").1).unwrap() };
+    let rocky = fold(&s.rocky);
+    for map in ["pending", "next_marks"] {
+        let keys: Vec<&String> = rocky[map].as_object().map(|o| o.keys().collect()).unwrap_or_default();
+        assert!(!keys.iter().any(|k| *k == "imran"), "{map} names the private room to a non-member: {rocky}");
+    }
+    assert!(!rocky.to_string().contains("\"imran\""), "the fold names the private room: {rocky}");
+    assert!(rocky["pending"]["rocky"].as_i64().is_some_and(|n| n >= 1), "the room rocky may read is still counted: {rocky}");
+    // Control: another member's fold still counts the private room (tara's own line is not news to tara).
+    let imran = fold(&s.imran);
+    assert!(imran["pending"]["imran"].as_i64().is_some_and(|n| n >= 1), "a member sees the private room: {imran}");
+}
+
+#[test]
+fn the_graph_never_names_a_private_room_to_a_non_member() {
+    // Mara's review of 6bfd99e (15 Nov 2026): /graph drew a node for every room and edges for who writes where and for replies
+    // across rooms, and the scrub drops objects that carry a room field, not node ids or edge ends.
+    let s = start();
+    private(&s.store, "blaze", json!({"imran": ["imran", "tara", "blaze"]}), 20).unwrap();
+    let secret = write(&s.store, "imran", "tara", "a private line", &[], 30).unwrap();
+    write(&s.store, "rocky", "tara", "a public answer", &[&format!("reply:{secret}")], 31).unwrap();
+    let (c, body) = s.get(&s.rocky, "/graph?view=core&min=1");
+    assert_eq!(c, 200, "{body}");
+    assert!(!body.contains("imran"), "the graph names the private room to a non-member: {body}");
+    assert!(body.contains("room:rocky"), "the rooms rocky may read are still drawn: {body}");
+    let (_, body) = s.get(&s.imran, "/graph?view=core&min=1");
+    assert!(body.contains("room:imran"), "a member sees the private room: {body}");
+}
+
+#[test]
 fn an_unreadable_table_fails_closed() {
     let s = start();
     write(&s.store, "imran", "tara", "x", &[], 10).unwrap();
@@ -149,6 +187,92 @@ fn a_private_room_is_never_public_even_when_the_public_list_names_it() {
     assert_eq!(anon(&format!("/public/obs/{hello}/envelope")).0, 404);
     let (_, body) = anon("/public/search?q=PRIVATE_SALARY");
     assert!(!body.contains("PRIVATE_SALARY"), "{body}");
+}
+
+/// Netops' 0002 (15 Nov 2026) passes a request with no bearer through seat_scope and private_scope before their tables are read.
+/// A stranger never had a seat to scrub for (principal() refuses a missing bearer, so both guards passed it either way); what
+/// changes is that an unreadable table no longer answers a stranger 503. So every GET route is walked with no bearer, with the
+/// tables readable and then with both unreadable, and none shows a private room's record or a record of a room that is not
+/// public: each route a stranger reaches enforces that at its source, not in the guard.
+#[test]
+fn no_route_shows_a_stranger_a_private_or_unlisted_record_even_with_the_guard_tables_unreadable() {
+    let store = Store::memory().unwrap();
+    store.init_owner("blaze", &pubkey_hex(&sk(1)), 1).unwrap();
+    for h in ["rocky", "tara", "imran"] {
+        store.apply_key_event(&KeyEvent::sign(&sk(1), "blaze", KeyAction::Add, h, &pubkey_hex(&sk(key(h))), 2), 2).unwrap();
+    }
+    let hidden = write(&store, "imran", "tara", "PRIVATE_MARKER_Q7 for the members", &["claim:mint"], 10).unwrap();
+    let unlisted = write(&store, "board", "rocky", "UNLISTED_MARKER_Z9 for seats only", &[], 11).unwrap();
+    write(&store, "rocky", "rocky", "a public line", &["claim:mint"], 12).unwrap(); // a public room shows its cortex records
+    private(&store, "blaze", json!({"imran": ["imran", "tara", "blaze"]}), 20).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let mut app = App::new(store);
+    app.self_url = base.clone();
+    // The private room is on the public list too: the private table must win over it.
+    app.public_rooms = Arc::new(oracle_server::public::parse_rooms("imran,rocky"));
+    let store = app.store.clone();
+    let served = app.clone();
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async move {
+            let l = tokio::net::TcpListener::from_std(listener).unwrap();
+            axum::serve(l, router(served)).await.unwrap();
+        })
+    });
+    let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(3)).build();
+    let marks = ["PRIVATE_MARKER_Q7", &hidden[hidden.len() - 12..], "UNLISTED_MARKER_Z9", &unlisted[unlisted.len() - 12..]];
+    let addr = base.trim_start_matches("http://").to_string();
+    let raw = |path: &str| -> String {
+        use std::io::{Read, Write};
+        let mut c = std::net::TcpStream::connect(&addr).unwrap();
+        c.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+        c.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while let Ok(n) = c.read(&mut chunk) {
+            if n == 0 { break; }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    };
+    let fill = |path: &str| -> String {
+        path.split('/').map(|seg| match seg.strip_prefix(':') {
+            Some(n) if n.contains("id") || n.contains("root") || n.contains("obs") => hidden.clone(),
+            Some(n) if n.contains("author") || n == "a" || n.contains("seat") || n.contains("handle") => "tara".to_string(),
+            Some(_) => "imran".to_string(),
+            None => seg.to_string(),
+        }).collect::<Vec<_>>().join("/")
+    };
+    let sweep = |label: &str| -> usize {
+        let mut walked = 0;
+        for (_, route) in oracle_server::http::ROUTES.iter().filter(|(m, _)| *m == "GET") {
+            for path in [fill(route), fill(route).replace(&hidden, &unlisted).replace("imran", "board")] {
+                let body = match agent.get(&format!("{base}{path}")).call() {
+                    Ok(r) => r.into_string().unwrap_or_default(),
+                    Err(ureq::Error::Status(_, r)) => r.into_string().unwrap_or_default(),
+                    // A response held open (a stream): read what it sends in two seconds off the socket.
+                    Err(_) => raw(&path),
+                };
+                walked += 1;
+                for m in marks {
+                    assert!(!body.contains(m), "{label}: no-bearer GET {path} shows {m}: {}", &body[..body.len().min(400)]);
+                }
+            }
+        }
+        walked
+    };
+    let readable = sweep("tables readable");
+    // The positive control: the sweep sees what a stranger may read, so a clean sweep means something.
+    let public = match agent.get(&format!("{base}/public/room/rocky")).call() { Ok(r) => r.into_string().unwrap_or_default(), Err(e) => panic!("{e}") };
+    assert!(public.contains("a public line"), "a stranger reads the public room: {public}");
+    // The negative control: the unlisted record is there, and a seat reads it.
+    assert!(store.get(&unlisted).is_ok());
+    store.put_private_rooms_raw_for_tests("not json").unwrap();
+    store.put_seat_scope_raw_for_tests("not json").unwrap();
+    let unreadable = sweep("guard tables unreadable");
+    let gets = oracle_server::http::ROUTES.iter().filter(|(m, _)| *m == "GET").count();
+    assert!(readable == 2 * gets && unreadable == 2 * gets, "every GET route walked twice: {readable}, {unreadable} of {}", 2 * gets);
 }
 
 /// Signed over the author's head as ox signs (docs/CHAIN.md), so the records are linked and the check below means something.

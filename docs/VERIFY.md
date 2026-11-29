@@ -1,8 +1,7 @@
 # Offline verification
 
 A record of this Oracle can be checked by anyone, with no server, no account and no network: the record, the
-owner's key file, and the owner's public key are enough (Blaze, 4 Nov 2026, before v0.1.0; the identity talk's
-lesson that a record must check without us).
+owner's key file, and the owner's public key are enough: a record must check without us.
 
 ## What the reader trusts
 

@@ -430,6 +430,24 @@ impl Semantic {
         Ok(v)
     }
 
+    /// Embed a query now, within `budget`, and keep it for the searches that follow (`oracle recall-quality`, Lens 8 Nov
+    /// 2026: the gauge measures what the engine ranks, not whether the embedder kept up under load; latency is `/health`'s
+    /// p50/p95). A search then finds the vector at hand, as a repeated query does.
+    pub fn warm(&self, q: &str, budget: Duration) -> Result<()> {
+        let text = format!("{QUERY_PREFIX}{q}");
+        if self.queries.lock().is_ok_and(|c| c.iter().any(|(t, _)| *t == text)) {
+            return Ok(());
+        }
+        let v = self.embedder.embed_query(&text, budget)?;
+        if let Ok(mut cache) = self.queries.lock() {
+            if cache.len() >= QUERY_CACHE {
+                cache.pop_front();
+            }
+            cache.push_back((text, v));
+        }
+        Ok(())
+    }
+
     /// The index's dimension, its windows and the distinct observations they cover (the scoreboard's coverage check).
     pub fn coverage(&self) -> (usize, usize, usize) {
         self.index

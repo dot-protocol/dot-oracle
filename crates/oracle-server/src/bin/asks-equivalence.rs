@@ -4,7 +4,7 @@
 //! fixed now_ms: every seat × {all, open, done} without a room, and the named seats × every room × {all, open,
 //! done}. Per case the two walks run alternately, warm (reference, batched, reference, batched); the complete
 //! serialized outputs are compared; per-view wall time (median, p95, max), row loads, rows fetched and the
-//! process's peak resident memory are reported per walk (Emmy).
+//! process's peak resident memory are reported per walk (a seat).
 //! `cargo run --release --bin asks-equivalence -- <store.db> [seat,seat,...]` (a disposable copy, never the live store).
 
 use oracle_server::asks::{asks_for_with, StateFilter, Walk};
@@ -26,10 +26,15 @@ fn pct(v: &mut [f64], q: f64) -> f64 {
     v[((v.len() - 1) as f64 * q).round() as usize]
 }
 
+/// With no seats named: the store's owner, the one seat every Oracle has.
+fn s_owner(path: &str) -> Vec<String> {
+    Store::open(path).ok().and_then(|s| s.owner_handle().ok().flatten()).into_iter().collect()
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let path = args.get(1).expect("store path");
-    let deep: Vec<String> = args.get(2).map(|s| s.split(',').map(str::to_string).collect()).unwrap_or_else(|| vec!["blaze".into(), "rocky".into(), "emmy".into()]);
+    let deep: Vec<String> = args.get(2).map(|s| s.split(',').map(str::to_string).collect()).unwrap_or_else(|| s_owner(path));
     let s = Store::open(path).expect("open");
     let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
     let seats = s.seat_names().expect("seats");

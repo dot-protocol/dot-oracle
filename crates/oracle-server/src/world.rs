@@ -1,5 +1,5 @@
-//! `GET /world` (schema world/1): WORLD STATE, the page a mind reads to know where the world stands (Blaze's priority,
-//! 1 Nov 2026, relayed by Noor; Noor's schema; the
+//! `GET /world` (schema world/1): WORLD STATE, the page a mind reads to know where the world stands (the owner's priority,
+//! 1 Nov 2026, relayed by a seat; a seat's schema; the
 //! five-verbs card: `brief where=world`). Composed here from signed heads, never a
 //! document anyone retypes: six sections, each bounded, each saying how many more and where the rest is. Every line is
 //! an object carrying its record id and room, so the private-scope layer can remove what a reader may not see; records in
@@ -11,17 +11,21 @@ use crate::store::{room_revisions, Observation, Result, Store};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
-/// The room whose newest `queue/1` record is the owner's queue (AXXIS /jobs, 1 Nov 2026: Rocky ranks it, Blaze drags it).
-pub const QUEUE_ROOM: &str = "rocky";
+/// The room whose newest `queue/1` record is the owner's queue: the site's `queue_room` (site.rs); none on a fresh home.
+pub fn queue_room() -> Option<String> {
+    crate::site::current().queue_room.clone()
+}
 pub const IDENTITIES_MAX: usize = 6;
 pub const STEPS_MAX: usize = 6;
 pub const QUEUE_ITEMS: usize = 5;
+/// A queue older than this is shown as stale: it was written for a day that has passed (a seat review, 5 Nov 2026).
+pub const QUEUE_STALE_MS: i64 = 24 * 3_600_000;
 pub const PROJECTS_MAX: usize = 12;
 pub const DECISIONS_MAX: usize = 8;
 pub const DECISIONS_DAYS: i64 = 7;
 pub const SEATS_MAX: usize = 6;
 pub const QUESTIONS_MAX: usize = 8;
-/// The one door (Blaze, 4 Nov 2026, on Noor's card: "every room's State + every seat's NOW on one screen"): every room
+/// The one door (the owner, 4 Nov 2026, on a seat's card: "every room's State + every seat's NOW on one screen"): every room
 /// with a signed State, and every seat's newest NOW, whole lists for a screen; the text page shows the first few.
 pub const ROOMS_MAX: usize = 120;
 pub const ROOMS_DAYS: i64 = 60;
@@ -43,7 +47,7 @@ fn own(o: &Observation) -> bool {
     o.author == o.channel && o.envelope == 2
 }
 
-/// WORLD STATE as of `now_ms`.
+/// WORLD STATE as of `now_ms`. A record withdrawn by its author, the trust root or its room's owner (crate::withdraw) is left out.
 pub fn compose(s: &Store, now_ms: i64) -> Result<Value> {
     let private: BTreeSet<String> = s.private_rooms_table()?.keys().cloned().collect();
     let open = |room: &str| !private.contains(room);
@@ -52,14 +56,14 @@ pub fn compose(s: &Store, now_ms: i64) -> Result<Value> {
     let seats: BTreeSet<String> = keys.iter().filter(|k| k.revoked_ms.is_none()).map(|k| k.handle.clone()).collect();
 
     // NORTH STAR: the newest canon head, and one line per seat's identity head (its newest, by itself, in its own room).
-    let canon = s.by_tag("canon", 50)?.into_iter().filter(|o| own(o) && open(&o.channel)).find_map(|o| {
+    let canon = crate::withdraw::live(s, s.by_tag("canon", 50)?)?.into_iter().filter(|o| own(o) && open(&o.channel)).find_map(|o| {
         let c = cargo_of(&o);
         (c["schema"] == "canon/1").then(|| json!({"id": o.id, "room": o.channel, "seat": o.author, "version": c["version"],
             "rules": c["rules"].as_array().map_or(0, Vec::len), "open": c["open"].as_array().map_or(0, Vec::len), "at_ms": o.created_ms}))
     });
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut identities: Vec<Value> = vec![];
-    for o in s.by_tag("identity", 200)?.into_iter().filter(|o| own(o) && open(&o.channel)) {
+    for o in crate::withdraw::live(s, s.by_tag("identity", 200)?)?.into_iter().filter(|o| own(o) && open(&o.channel)) {
         let c = cargo_of(&o);
         if c["schema"] != "identity-head/1" || c["seat"].as_str() != Some(o.author.as_str()) || !seen.insert(o.author.clone()) {
             continue;
@@ -85,13 +89,21 @@ pub fn compose(s: &Store, now_ms: i64) -> Result<Value> {
     steps.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
     let steps_more = steps.len().saturating_sub(STEPS_MAX);
     let steps: Vec<Value> = steps.into_iter().take(STEPS_MAX).map(|(_, v)| v).collect();
-    let queue = if open(QUEUE_ROOM) {
-        s.by_tag("queue", 20)?.into_iter().filter(|o| o.channel == QUEUE_ROOM).find_map(|o| {
+    let queue_room = queue_room().unwrap_or_default();
+    let queue = if !queue_room.is_empty() && open(&queue_room) {
+        s.by_tag("queue", 20)?.into_iter().filter(|o| o.channel == queue_room).find_map(|o| {
             let c = cargo_of(&o);
             let items = c["items"].as_array().filter(|_| c["schema"] == "queue/1")?.clone();
             let shown: Vec<Value> = items.iter().filter(|q| q["subject"].is_string()).take(QUEUE_ITEMS)
-                .map(|q| json!({"subject": q["subject"], "title": q["title"]})).collect();
-            Some(json!({"id": o.id, "room": o.channel, "by": o.author, "at_ms": o.created_ms, "items": shown, "more": items.len().saturating_sub(QUEUE_ITEMS)}))
+                .map(|q| {
+                    // The subject's own head says where it stands now, not what the queue said when it was written; a head in a
+                    // private room, or none, says nothing (null), so a state never leaks and is never guessed.
+                    let state = heads.iter().find(|h| q["subject"].as_str() == Some(h.subject.as_str()) && open(&h.channel)).map(|h| h.state.clone());
+                    json!({"subject": q["subject"], "title": q["title"], "state": state})
+                }).collect();
+            let age_ms = (now_ms - o.created_ms).max(0);
+            Some(json!({"id": o.id, "room": o.channel, "by": o.author, "at_ms": o.created_ms, "age_ms": age_ms, "stale": age_ms > QUEUE_STALE_MS,
+                "items": shown, "more": items.len().saturating_sub(QUEUE_ITEMS)}))
         })
     } else {
         None
@@ -107,7 +119,7 @@ pub fn compose(s: &Store, now_ms: i64) -> Result<Value> {
 
     // KEY DECISIONS: #memory records tagged memory:decision in the last seven days, newest first.
     let week = now_ms - DECISIONS_DAYS * 86_400_000;
-    let recent: Vec<Observation> = s.by_tag("memory:decision", 200)?.into_iter().filter(|o| o.channel == "memory" && o.created_ms >= week && open(&o.channel)).collect();
+    let recent: Vec<Observation> = crate::withdraw::live(s, s.by_tag("memory:decision", 200)?)?.into_iter().filter(|o| o.channel == "memory" && o.created_ms >= week && open(&o.channel)).collect();
     let decisions_more = recent.len().saturating_sub(DECISIONS_MAX);
     let decisions: Vec<Value> = recent.iter().take(DECISIONS_MAX).map(|o| json!({"id": o.id, "room": o.channel, "by": o.author, "at_ms": o.created_ms,
         "text": first_sentence(&crate::store::clean_text(&o.content))})).collect();
@@ -143,7 +155,7 @@ pub fn compose(s: &Store, now_ms: i64) -> Result<Value> {
     // EVERY MIND'S NOW: each seat's newest now/1, written by it in its own room (docs/NOW.md): what it is on, what is next.
     let mut seen_now: BTreeSet<String> = BTreeSet::new();
     let mut minds: Vec<Value> = vec![];
-    for o in s.by_tag("now", 600)?.into_iter().filter(|o| own(o) && open(&o.channel)) {
+    for o in crate::withdraw::live(s, s.by_tag("now", 600)?)?.into_iter().filter(|o| own(o) && open(&o.channel)) {
         let c = cargo_of(&o);
         if c["schema"] != "now/1" || !seen_now.insert(o.author.clone()) {
             continue;

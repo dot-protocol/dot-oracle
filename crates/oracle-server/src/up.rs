@@ -2,11 +2,11 @@
 //!
 //! It does what a new user did by hand in six steps (init, serve, seat add, ox setup, ox doctor, `claude mcp add`): makes the Oracle
 //! and your owner key if there is none, gives your agent a seat, runs the server as a per-user service (launchd on macOS, systemd
-//! --user on Linux) so it survives a reboot, points `ox` at it, finds the agents installed here and, after showing the plan and asking,
+//! --user on Linux, a logon task on Windows) so it survives a reboot, points `ox` at it, finds the agents installed here and, after showing the plan and asking,
 //! connects each of them over MCP. It never needs root.
 //!
 //! The plan is made from a read-only look at the machine, before anything is created or opened for writing: `--plan` and a declined
-//! prompt leave every byte as it was (Emmy's review of 5005a36). What is already there is kept: an `ox` home that holds a seat, a
+//! prompt leave every byte as it was (a seat's review of 5005a36). What is already there is kept: an `ox` home that holds a seat, a
 //! service another Oracle registered, an agent's existing "oracle" server. A conflict stops the plan and says so; nothing is replaced.
 //! A failed agent step fails the run, and `--agents-only` retries the agent steps on the seat already made.
 
@@ -28,7 +28,7 @@ pub struct Up {
     pub no_service: bool,
     pub ox_home: Option<PathBuf>,
     pub agents_only: bool,
-    /// Capture sessions into memories (hooks on compact and end). Off unless asked (Blaze, 5 Nov 2026: 'Capture off until
+    /// Capture sessions into memories (hooks on compact and end). Off unless asked (the owner, 5 Nov 2026: 'Capture off until
     /// explicitly enabled').
     pub capture: bool,
 }
@@ -185,7 +185,7 @@ fn agent_steps(wanted: &[String], ox: &Path, ox_home: &Path, capture_on: bool) -
     let brief = format!("{} --home {} brief", sh_quote(&ox_s), sh_quote(&home_s));
     let capture = |agent: &str| format!("{} --home {} capture --hook {agent}", sh_quote(&ox_s), sh_quote(&home_s));
     let cursor_dir = home_dir()?.join(".cursor");
-    // Capture is off until the owner turns it on (Blaze, 5 Nov 2026, Emmy's card): by default
+    // Capture is off until the owner turns it on (the owner, 5 Nov 2026, a seat's card): by default
     // an agent only wakes with the brief; `oracle up --capture` adds the compact and end hooks.
     let keep = |v: Vec<(&'static str, String)>| -> Vec<(&'static str, String)> { v.into_iter().enumerate().filter(|(i, _)| *i == 0 || capture_on).map(|(_, x)| x).collect() };
     let plans: [HookPlan; 3] = [
@@ -302,7 +302,7 @@ pub fn plist_body(exe: &str, home: &str, bind: &str, log: &str) -> String {
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>Label</key><string>world.axxis.oracle</string>
+  <key>Label</key><string>{LABEL}</string>
   <key>ProgramArguments</key><array><string>{exe}</string><string>--home</string><string>{home}</string><string>serve</string><string>--bind</string><string>{bind}</string></array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
@@ -318,6 +318,144 @@ pub fn unit_body(exe: &str, home: &str, bind: &str) -> String {
     format!("[Unit]\nDescription=Oracle (oracle up)\n\n[Service]\nExecStart={line}\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n")
 }
 
+/// The per-user service's name: the launchd label on macOS and the Task Scheduler task on Windows, one name on every OS.
+pub const LABEL: &str = "dev.dotoracle.oracle";
+/// The name v0.1.0 gave the same service. On an upgrade `oracle up` removes its own old job ([`legacy_launchd_plan`],
+/// [`legacy_task_plan`]) before it registers [`LABEL`]; an old job that runs another Oracle is never touched.
+pub const LEGACY_LABEL: &str = "world.axxis.oracle"; // public-names: allow (the v0.1.0 service name, removed on upgrade)
+pub const TASK: &str = LABEL;
+
+/// What `oracle up` does with a service of the old name.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Legacy {
+    /// There is none.
+    Absent,
+    /// It is this Oracle's own (the same binary, home, bind and log): removed before the new one is registered.
+    Remove,
+    /// It is not provably this Oracle's: the plan stops and says why.
+    Refuse(String),
+}
+
+/// The old launchd job: `existing` is its plist's text (None when there is no file), `ours` the plist this run writes,
+/// `loaded` whether launchd has the old label loaded.
+pub fn legacy_launchd_plan(existing: Option<&str>, ours: &str, loaded: bool) -> Legacy {
+    match existing {
+        Some(body) if body == ours.replace(LABEL, LEGACY_LABEL) => Legacy::Remove,
+        Some(_) => Legacy::Refuse(format!(
+            "an older launchd job {LEGACY_LABEL} runs another Oracle (another home, bind or binary); `oracle up` never replaces it. Use --no-service, or remove it yourself"
+        )),
+        None if loaded => Legacy::Refuse(format!(
+            "launchd has {LEGACY_LABEL} loaded with no plist in ~/Library/LaunchAgents, so it is not provably this Oracle's; not touched. Use --no-service, or bootout it yourself"
+        )),
+        None => Legacy::Absent,
+    }
+}
+
+/// The command that unloads the old launchd job (its plist is then deleted). A job that is not loaded makes it fail; that
+/// failure is ignored, the file is still removed.
+pub fn launchd_removal(uid: &str) -> Vec<Vec<String>> {
+    vec![vec!["launchctl".to_string(), "bootout".into(), format!("gui/{uid}/{LEGACY_LABEL}")]]
+}
+
+/// The old logon task: `found` when `schtasks /Query` knows the old name, `registered` its first action, `ours` the action
+/// this run registers.
+pub fn legacy_task_plan(found: bool, registered: Option<(String, String)>, ours: &(String, String)) -> Legacy {
+    match (found, registered) {
+        (false, _) => Legacy::Absent,
+        (true, Some(a)) if &a == ours => Legacy::Remove,
+        (true, _) => Legacy::Refuse(format!(
+            "an older logon task {LEGACY_LABEL} runs another Oracle (another home, bind or binary); `oracle up` never replaces it. Use --no-service, or remove it yourself (schtasks /Delete /TN {LEGACY_LABEL})"
+        )),
+    }
+}
+
+/// The commands that stop and delete the old logon task. `/End` fails when it is not running; only `/Delete` must succeed.
+pub fn task_removal() -> Vec<Vec<String>> {
+    vec![
+        vec!["schtasks".to_string(), "/End".into(), "/TN".into(), LEGACY_LABEL.into()],
+        vec!["schtasks".to_string(), "/Delete".into(), "/TN".into(), LEGACY_LABEL.into(), "/F".into()],
+    ]
+}
+
+fn run_argv(argv: &[String], must: bool) -> Result<()> {
+    let out = Command::new(&argv[0]).args(&argv[1..]).stdout(Stdio::null()).output().with_context(|| format!("cannot run {}", argv[0]))?;
+    if must && !out.status.success() {
+        bail!("{} exited {}: {}", argv.join(" "), out.status, console_text(&out.stderr).trim());
+    }
+    Ok(())
+}
+
+/// The logon task's action: `oracle serve` with no console window (`conhost --headless`) and its output appended to serve.log,
+/// through cmd.exe because a task has no redirection of its own. None when a value holds what cmd.exe or the argument parser
+/// would read as syntax even inside quotes: `"`, `%` (expanded), a line break, or a trailing `\` (which escapes the closing quote).
+pub fn task_action(exe: &str, home: &str, bind: &str, log: &str) -> Option<(String, String)> {
+    let safe = |v: &str| !v.is_empty() && !v.ends_with('\\') && !v.chars().any(|c| matches!(c, '"' | '%' | '\n' | '\r'));
+    if ![exe, home, bind, log].into_iter().all(safe) {
+        return None;
+    }
+    // cmd /s /c strips the outer pair of quotes and runs the rest as written; /d skips AutoRun, /v:off keeps '!' literal.
+    let args = format!(r#"--headless cmd.exe /d /v:off /s /c ""{exe}" --home "{home}" serve --bind "{bind}" >> "{log}" 2>&1""#);
+    Some(("conhost.exe".to_string(), args))
+}
+
+/// The logon task as Task Scheduler takes it (the shape the DOT Iris agent registers): at this user's logon, as this user,
+/// never elevated; no time limit (the default stops a task after 72 hours), one instance, restarted when it fails.
+pub fn task_xml(user_sid: &str, command: &str, arguments: &str) -> String {
+    let (user, command, arguments) = (xml_escape(user_sid), xml_escape(command), xml_escape(arguments));
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>dotOracle: oracle serve at logon, for this user only (oracle up)</Description></RegistrationInfo>
+  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger></Triggers>
+  <Principals><Principal id="Owner"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <RestartOnFailure><Interval>PT1M</Interval><Count>3</Count></RestartOnFailure>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Owner"><Exec><Command>{command}</Command><Arguments>{arguments}</Arguments></Exec></Actions>
+</Task>
+"#
+    )
+}
+
+/// The bytes schtasks /XML reads without complaint: UTF-16 little-endian with its byte-order mark, as the XML declares.
+pub fn utf16_le(text: &str) -> Vec<u8> {
+    let mut b = vec![0xFF, 0xFE];
+    b.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+    b
+}
+
+/// This user's SID from `whoami /user /fo csv /nh` (`"pc\\name","S-1-5-21-…"`): the last field.
+pub fn sid_from_whoami(out: &str) -> Option<String> {
+    let sid = out.trim().rsplit(',').next()?.trim().trim_matches('"');
+    sid.starts_with("S-1-").then(|| sid.to_string())
+}
+
+/// What schtasks prints, as text: it writes UTF-16 to some consoles and the code page to others.
+fn console_text(bytes: &[u8]) -> String {
+    if bytes.len() >= 2 && bytes.len().is_multiple_of(2) && bytes.iter().skip(1).step_by(2).filter(|b| **b == 0).count() * 2 >= bytes.len() / 2 {
+        let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+        return String::from_utf16_lossy(&units).trim_start_matches('\u{feff}').to_string();
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// The command and arguments of a task's first action, from `schtasks /Query /XML`, unescaped.
+pub fn registered_action(xml: &str) -> Option<(String, String)> {
+    let get = |tag: &str| -> Option<String> {
+        let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
+        let a = xml.find(&open)? + open.len();
+        let b = a + xml[a..].find(&close)?;
+        Some(xml[a..b].replace("&quot;", "\"").replace("&apos;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&"))
+    };
+    Some((get("Command")?, get("Arguments").unwrap_or_default()))
+}
+
 /// The per-user service that keeps `oracle serve` running across reboots, or None where this OS has no supported one yet.
 /// A service file already there is kept when it is this one, and stops the plan when it is another Oracle's.
 fn service_step(home: &Path, bind: &str) -> Result<Option<Step>> {
@@ -330,21 +468,35 @@ fn service_step(home: &Path, bind: &str) -> Result<Option<Step>> {
         )
     };
     if cfg!(target_os = "macos") {
-        let plist = home_dir()?.join("Library/LaunchAgents/world.axxis.oracle.plist");
+        let agents = home_dir()?.join("Library/LaunchAgents");
+        let plist = agents.join(format!("{LABEL}.plist"));
+        let old_plist = agents.join(format!("{LEGACY_LABEL}.plist"));
         let body = plist_body(&exe, &home_s, bind, &home.join("serve.log").display().to_string());
         let uid = String::from_utf8(Command::new("id").arg("-u").output()?.stdout)?.trim().to_string();
         let target = format!("gui/{uid}");
-        let loaded = Command::new("launchctl").args(["print", &format!("{target}/world.axxis.oracle")]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+        let is_loaded = |label: &str| Command::new("launchctl").args(["print", &format!("{target}/{label}")]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+        let loaded = is_loaded(LABEL);
+        let legacy = match legacy_launchd_plan(read_or_absent(&old_plist)?.as_deref(), &body, is_loaded(LEGACY_LABEL)) {
+            Legacy::Refuse(why) => bail!("{why}"),
+            l => l,
+        };
         match read_or_absent(&plist)? {
             Some(t) if t != body => return Err(refuse(&plist)),
-            Some(_) if loaded => return Ok(Some(Step { say: format!("the server already runs at login: {} (launchd); kept", plist.display()), run: None })),
+            Some(_) if loaded && legacy == Legacy::Absent => return Ok(Some(Step { say: format!("the server already runs at login: {} (launchd); kept", plist.display()), run: None })),
             Some(_) => {}
-            None if loaded => bail!("launchd already runs world.axxis.oracle from somewhere other than {}; not replaced. Use --no-service", plist.display()),
+            None if loaded => bail!("launchd already runs {LABEL} from somewhere other than {}; not replaced. Use --no-service", plist.display()),
             None => {}
         }
+        let moved = if legacy == Legacy::Remove { format!(", replacing the v0.1.0 job {}", old_plist.display()) } else { String::new() };
         return Ok(Some(Step {
-            say: format!("run the server at login: {} (launchd)", plist.display()),
+            say: format!("run the server at login: {} (launchd){moved}", plist.display()),
             run: Some(Box::new(move || {
+                if legacy == Legacy::Remove {
+                    for argv in launchd_removal(&uid) {
+                        run_argv(&argv, false)?;
+                    }
+                    std::fs::remove_file(&old_plist).with_context(|| format!("cannot remove {}", old_plist.display()))?;
+                }
                 std::fs::create_dir_all(plist.parent().unwrap())?;
                 std::fs::write(&plist, body)?;
                 let st = Command::new("launchctl").args(["bootstrap", &target, &plist.display().to_string()]).status()?;
@@ -379,6 +531,65 @@ fn service_step(home: &Path, bind: &str) -> Result<Option<Step>> {
                     if !st.success() {
                         bail!("systemctl {} exited {st}", args.join(" "));
                     }
+                }
+                Ok(())
+            })),
+        }));
+    }
+    if cfg!(windows) {
+        let log = home.join("serve.log").display().to_string();
+        let Some((command, arguments)) = task_action(&exe, &home_s, bind, &log) else {
+            return Ok(Some(Step {
+                say: format!("no logon task: {} or {} holds a character cmd.exe would read (\" or %), or ends in \\; start the server yourself", exe, home_s),
+                run: None,
+            }));
+        };
+        let whoami = Command::new("whoami").args(["/user", "/fo", "csv", "/nh"]).output().context("cannot run whoami to read this user's SID")?;
+        let sid = sid_from_whoami(&console_text(&whoami.stdout)).context("whoami printed no SID for this user")?;
+        let query = Command::new("schtasks").args(["/Query", "/TN", TASK, "/XML"]).output().context("cannot run schtasks")?;
+        let same = if query.status.success() {
+            match registered_action(&console_text(&query.stdout)) {
+                Some((c, a)) if c == command && a == arguments => true,
+                _ => bail!(
+                    "the logon task {TASK} already runs an Oracle (another home, bind or binary); `oracle up` never replaces it. Use --no-service, or remove it yourself (schtasks /Delete /TN {TASK})"
+                ),
+            }
+        } else {
+            false
+        };
+        let old = Command::new("schtasks").args(["/Query", "/TN", LEGACY_LABEL, "/XML"]).output().context("cannot run schtasks")?;
+        let ours = (command.clone(), arguments.clone());
+        let legacy = match legacy_task_plan(old.status.success(), registered_action(&console_text(&old.stdout)), &ours) {
+            Legacy::Refuse(why) => bail!("{why}"),
+            l => l,
+        };
+        let xml = task_xml(&sid, &command, &arguments);
+        let moved = if legacy == Legacy::Remove { format!(", replacing the v0.1.0 task {LEGACY_LABEL}") } else { String::new() };
+        return Ok(Some(Step {
+            say: if same {
+                format!("the server runs at logon: Task Scheduler task {TASK} (already registered; started), log {log}")
+            } else {
+                format!("run the server at logon: Task Scheduler task {TASK} (this user, not elevated), log {log}{moved}")
+            },
+            run: Some(Box::new(move || {
+                if legacy == Legacy::Remove {
+                    for (i, argv) in task_removal().iter().enumerate() {
+                        run_argv(argv, i > 0)?;
+                    }
+                }
+                if !same {
+                    let file = std::env::temp_dir().join(format!("oracle-up-task-{}.xml", std::process::id()));
+                    std::fs::write(&file, utf16_le(&xml))?;
+                    let out = Command::new("schtasks").args(["/Create", "/TN", TASK, "/XML"]).arg(&file).output();
+                    std::fs::remove_file(&file).ok();
+                    let out = out.context("cannot run schtasks")?;
+                    if !out.status.success() {
+                        bail!("schtasks /Create exited {}: {}", out.status, console_text(&out.stderr).trim());
+                    }
+                }
+                let out = Command::new("schtasks").args(["/Run", "/TN", TASK]).output().context("cannot run schtasks")?;
+                if !out.status.success() {
+                    bail!("schtasks /Run exited {}: {}", out.status, console_text(&out.stderr).trim());
                 }
                 Ok(())
             })),
@@ -563,12 +774,56 @@ pub fn run(home: &Path, db: &Path, key_path: impl Fn(&str) -> PathBuf, a: Up) ->
     }
     // 5. The agents, then 6. the proof (ox doctor).
     connect(agents, &a.agents, &ox, &ox_home)?;
-    println!("Oracle is up. A new Claude Code, Codex or Cursor session wakes with the brief, and what it decides and learns is captured when it compacts or ends (docs/CAPTURE.md; Codex asks you to trust the hooks once with /hooks). Any other agent: ask it to call oracle_brief.");
+    println!("{}", closing_line(a.capture));
     Ok(())
+}
+
+/// The last line `oracle up` prints. Capture is off unless asked (457f09f), so it may promise capture only when `capture` is on.
+fn closing_line(capture: bool) -> String {
+    let what = if capture {
+        "wakes with the brief, and what it decides and learns is captured when it compacts or ends (docs/CAPTURE.md)"
+    } else {
+        "wakes with the brief; nothing is captured when it compacts or ends unless you run `oracle up --capture` (docs/CAPTURE.md)"
+    };
+    format!("Oracle is up. A new Claude Code, Codex or Cursor session {what}. Codex asks you to trust the hooks once with /hooks. Any other agent: ask it to call oracle_brief.")
 }
 
 #[cfg(test)]
 mod tests {
+    use super::{launchd_removal, legacy_launchd_plan, legacy_task_plan, plist_body, task_removal, Legacy, LABEL, LEGACY_LABEL};
+
+    /// A v0.1.0 install registered the server as world.axxis.oracle; `oracle up` now names it dev.dotoracle.oracle and moves
+    /// its own old job out of the way. An old job that runs another Oracle is never touched.
+    #[test]
+    fn an_old_launchd_job_of_this_oracle_is_removed_and_another_oracles_is_refused() {
+        assert_ne!(LABEL, LEGACY_LABEL);
+        let ours = plist_body("/u/bin/oracle", "/u/.oracle-node", "127.0.0.1:8900", "/u/.oracle-node/serve.log");
+        assert!(ours.contains(&format!("<string>{LABEL}</string>")) && !ours.contains(LEGACY_LABEL), "{ours}");
+        let old = ours.replace(LABEL, LEGACY_LABEL);
+        assert_eq!(legacy_launchd_plan(None, &ours, false), Legacy::Absent);
+        assert_eq!(legacy_launchd_plan(Some(&old), &ours, true), Legacy::Remove);
+        assert_eq!(legacy_launchd_plan(Some(&old), &ours, false), Legacy::Remove);
+        let other = old.replace("127.0.0.1:8900", "127.0.0.1:9900");
+        assert!(matches!(legacy_launchd_plan(Some(&other), &ours, true), Legacy::Refuse(_)));
+        // Loaded with no plist on disk: not provably ours, so not touched.
+        assert!(matches!(legacy_launchd_plan(None, &ours, true), Legacy::Refuse(_)));
+        let cmds = launchd_removal("501");
+        assert_eq!(cmds, vec![vec!["launchctl".to_string(), "bootout".into(), format!("gui/501/{LEGACY_LABEL}")]]);
+    }
+
+    #[test]
+    fn an_old_logon_task_of_this_oracle_is_removed_and_another_oracles_is_refused() {
+        let ours = ("conhost.exe".to_string(), "--headless cmd.exe /d /v:off /s /c \"\"C:\\o.exe\" serve\"".to_string());
+        assert_eq!(legacy_task_plan(false, None, &ours), Legacy::Absent);
+        assert_eq!(legacy_task_plan(true, Some(ours.clone()), &ours), Legacy::Remove);
+        assert!(matches!(legacy_task_plan(true, Some(("conhost.exe".into(), "other".into())), &ours), Legacy::Refuse(_)));
+        assert!(matches!(legacy_task_plan(true, None, &ours), Legacy::Refuse(_)));
+        assert_eq!(task_removal(), vec![
+            vec!["schtasks".to_string(), "/End".into(), "/TN".into(), LEGACY_LABEL.into()],
+            vec!["schtasks".to_string(), "/Delete".into(), "/TN".into(), LEGACY_LABEL.into(), "/F".into()],
+        ]);
+    }
+
     #[test]
     fn capture_hooks_are_added_only_when_asked() {
         // Blaze, 5 Nov 2026: capture off until explicitly enabled. The start hook alone by default; with --capture, all three.
@@ -576,6 +831,22 @@ mod tests {
         let v = || vec![("SessionStart", "b".to_string()), ("PreCompact", "c".to_string()), ("SessionEnd", "c".to_string())];
         assert_eq!(keep(false, v()), ["SessionStart"]);
         assert_eq!(keep(true, v()), ["SessionStart", "PreCompact", "SessionEnd"]);
+    }
+
+    #[test]
+    fn the_closing_line_promises_capture_only_when_capture_is_on() {
+        let off = closing_line(false);
+        let on = closing_line(true);
+        // Without --capture only the brief hook is installed: the line must not say anything is captured, and must say how to turn it on.
+        assert!(!off.contains("learns") && !off.contains("what it decides"), "off promises capture: {off}");
+        assert!(off.contains("nothing is captured"), "off should say nothing is captured: {off}");
+        assert!(off.contains("--capture"), "off line should name --capture: {off}");
+        assert!(off.contains("wakes with the brief"), "off: {off}");
+        // With --capture the compact and end hooks exist, so the line may say so.
+        assert!(on.contains("captured when it compacts or ends"), "on: {on}");
+        assert!(on.contains("wakes with the brief"), "on: {on}");
+        // Both keep the way to reach any other agent.
+        assert!(off.contains("oracle_brief") && on.contains("oracle_brief"));
     }
 
     use super::*;
@@ -638,6 +909,49 @@ mod tests {
         let weird = "/tmp/a b/o'brien & $HOME `x`";
         let out = Command::new("sh").args(["-c", &format!("printf %s {}", sh_quote(weird))]).output().unwrap();
         assert_eq!(String::from_utf8(out.stdout).unwrap(), weird);
+    }
+
+    #[test]
+    fn the_logon_task_runs_serve_without_a_window_and_logs_beside_the_home() {
+        let (cmd, args) = task_action(r"C:\Users\a b\AppData\Local\dotOracle\bin\oracle.exe", r"C:\Users\a b\.oracle-node", "127.0.0.1:8900", r"C:\Users\a b\.oracle-node\serve.log").unwrap();
+        assert_eq!(cmd, "conhost.exe");
+        assert_eq!(
+            args,
+            r#"--headless cmd.exe /d /v:off /s /c ""C:\Users\a b\AppData\Local\dotOracle\bin\oracle.exe" --home "C:\Users\a b\.oracle-node" serve --bind "127.0.0.1:8900" >> "C:\Users\a b\.oracle-node\serve.log" 2>&1""#
+        );
+        // What cmd.exe or the argument parser would read as syntax is refused, not escaped and hoped for.
+        for bad in [r"C:\100%\h", r#"C:\a"b"#, "C:\\h\\", "C:\\a\nb", ""] {
+            assert_eq!(task_action("oracle.exe", bad, "127.0.0.1:8900", "l"), None, "{bad:?}");
+        }
+        assert!(task_action(r"C:\R&D (x)\oracle.exe", r"C:\R&D (x)\h", "127.0.0.1:8900", r"C:\R&D (x)\h\serve.log").is_some(), "& and () are literal inside quotes");
+    }
+
+    #[test]
+    fn the_logon_task_is_this_users_unelevated_and_never_timed_out() {
+        let (cmd, args) = task_action(r"C:\o\oracle.exe", r"C:\R&D\h", "127.0.0.1:8900", r"C:\R&D\h\serve.log").unwrap();
+        let xml = task_xml("S-1-5-21-1-2-3-1001", &cmd, &args);
+        for want in [
+            "<LogonTrigger><Enabled>true</Enabled><UserId>S-1-5-21-1-2-3-1001</UserId></LogonTrigger>",
+            "<LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel>",
+            "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>",
+            "<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>",
+            "<Command>conhost.exe</Command>",
+            "R&amp;D",
+        ] {
+            assert!(xml.contains(want), "{want} in\n{xml}");
+        }
+        // What schtasks /Query /XML gives back reads as the action written, so a second `oracle up` keeps the task.
+        assert_eq!(registered_action(&xml), Some((cmd, args)));
+        let bytes = utf16_le(&xml);
+        assert_eq!(&bytes[..4], &[0xFF, 0xFE, b'<', 0]);
+        assert_eq!(console_text(&bytes), xml, "UTF-16 output reads back as the text");
+        assert_eq!(console_text(xml.as_bytes()), xml);
+    }
+
+    #[test]
+    fn the_sid_is_the_last_field_whoami_prints() {
+        assert_eq!(sid_from_whoami("\"desktop-x\\a, b\",\"S-1-5-21-111-222-333-1001\"\r\n").as_deref(), Some("S-1-5-21-111-222-333-1001"));
+        assert_eq!(sid_from_whoami("ERROR: no user"), None);
     }
 
     #[test]

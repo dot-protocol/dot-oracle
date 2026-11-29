@@ -1,8 +1,8 @@
-//! Marks on Oracle observations (Blaze, 27 Oct 2026: Brain cases become a native part of Oracle, made in live conversations and
+//! Marks on Oracle observations (the owner, 27 Oct 2026: Brain cases become a native part of Oracle, made in live conversations and
 //! held for his approval; docs/CORTEX.md "Marks on Oracle observations"). A seat in a chat names an observation it can read and the
 //! exact words in it; this turns that into the `cortex:mark` message the cortex fold already reads (source `{system: "oracle",
 //! message, start, end, sha256}`, labels, intents, note), the `cortex:link` messages that give it lineage, and the `cortex:verdict`
-//! message that is Blaze's answer. `ox mark`, `ox verdict` and the MCP tools `oracle_mark`, `oracle_verdict` are this one code.
+//! message that is the owner's answer. `ox mark`, `ox verdict` and the MCP tools `oracle_mark`, `oracle_verdict` are this one code.
 
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
@@ -10,8 +10,11 @@ use serde_json::{json, Value};
 /// The fourteen tests of docs/BRAIN-CASES.md, plus the three working labels the cases page uses.
 pub const LABELS: [&str; 17] = [
     "Question", "Vision", "Problem", "Plan", "Decision", "Rule", "Discovery", "Breakthrough", "Solution", "Oracle-core design",
-    "Pattern", "Claim", "Prediction", "Profile", "Belief", "Idea", "For Rocky",
+    "Pattern", "Claim", "Prediction", "Profile", "Belief", "Idea", "For Rocky", // public-names: allow (a stored label older marks carry)
 ];
+/// The labels a caller is offered (tool schemas, error text): every one but the last, an operator's private working label
+/// that is still accepted on a mark so records that carry it keep validating.
+pub const PUBLIC_LABELS: usize = 16;
 /// The thirteen link kinds of the cortex (oracle-server cortex.rs LINKS).
 pub const LINK_KINDS: [&str; 13] = ["about", "asks", "answers", "depends-on", "is-same-as", "part-of", "generates", "contradicts", "constrains", "completes", "said-by", "refines", "supports"];
 pub const VERDICTS: [&str; 3] = ["approve", "reject", "note"];
@@ -77,11 +80,11 @@ pub fn mark_message(observation: &str, content: &str, quote: &str, nth: usize, l
         bail!("the observation is an OBS-… id");
     }
     if labels.is_empty() {
-        bail!("a mark needs at least one label: {}", LABELS.join(", "));
+        bail!("a mark needs at least one label: {}", LABELS[..PUBLIC_LABELS].join(", "));
     }
     for l in labels {
         if !LABELS.contains(&l.as_str()) {
-            bail!("label {l:?} is not one of {}", LABELS.join(", "));
+            bail!("label {l:?} is not one of {}", LABELS[..PUBLIC_LABELS].join(", "));
         }
     }
     let links: Vec<(String, String)> = links.iter().map(|l| parse_link(l)).collect::<Result<_>>()?;
@@ -112,7 +115,7 @@ pub fn link_message(from: &str, kind: &str, to: &str) -> (String, Value, Vec<Str
     (format!("link: {from} —{kind}→ {to}"), json!({"schema": "cortex-link/1", "from": from, "to": to, "kind": kind}), vec!["cortex:link".to_owned(), "schema:cortex-link/1".to_owned()])
 }
 
-/// Blaze's answer on a mark or node.
+/// The owner's answer on a mark or node.
 pub fn verdict_message(target: &str, verdict: &str, text: Option<&str>, by: Option<&str>) -> Result<(String, Value, Vec<String>)> {
     if !VERDICTS.contains(&verdict) {
         bail!("verdict is approve, reject or note");

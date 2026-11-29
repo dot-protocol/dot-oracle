@@ -1,0 +1,13 @@
+{"ids": ["g0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9"], "need": ["g0"], "k": 10, "score": {"need": 1, "page": 10, "found": 1, "cov": 1.0, "ndcg": 1.0, "density": 0.1, "rq": 1.0, "first_rank": 1}}
+{"ids": ["x0", "g0", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9"], "need": ["g0"], "k": 10, "score": {"need": 1, "page": 10, "found": 1, "cov": 1.0, "ndcg": 0.6309297535714575, "density": 0.1, "rq": 0.7737056144690833, "first_rank": 2}}
+{"ids": ["x0", "x1", "g0", "x3", "x4", "x5", "x6", "x7", "x8", "x9"], "need": ["g0"], "k": 10, "score": {"need": 1, "page": 10, "found": 1, "cov": 1.0, "ndcg": 0.5, "density": 0.1, "rq": 0.6666666666666666, "first_rank": 3}}
+{"ids": ["x0", "x1", "x2", "x3", "x4", "g0", "x6", "x7", "x8", "x9"], "need": ["g0"], "k": 10, "score": {"need": 1, "page": 10, "found": 1, "cov": 1.0, "ndcg": 0.3562071871080222, "density": 0.1, "rq": 0.5252990700743871, "first_rank": 6}}
+{"ids": ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "g0"], "need": ["g0"], "k": 10, "score": {"need": 1, "page": 10, "found": 1, "cov": 1.0, "ndcg": 0.2890648263178879, "density": 0.1, "rq": 0.4484876484351509, "first_rank": 10}}
+{"ids": ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9"], "need": ["g0"], "k": 10, "score": {"need": 1, "page": 10, "found": 0, "cov": 0.0, "ndcg": 0.0, "density": 0.0, "rq": 0.0, "first_rank": null}}
+{"ids": [], "need": ["g0"], "k": 10, "score": {"need": 1, "page": 0, "found": 0, "cov": 0.0, "ndcg": 0.0, "density": 0.0, "rq": 0.0, "first_rank": null}}
+{"ids": ["x0", "x1", "g0"], "need": ["g0"], "k": 10, "score": {"need": 1, "page": 3, "found": 1, "cov": 1.0, "ndcg": 0.5, "density": 0.3333333333333333, "rq": 0.6666666666666666, "first_rank": 3}}
+{"ids": ["g0", "x1", "x2", "x3", "g1", "x5", "x6", "x7", "x8", "x9"], "need": ["g0", "g1"], "k": 10, "score": {"need": 2, "page": 10, "found": 2, "cov": 1.0, "ndcg": 0.8503449055347546, "density": 0.2, "rq": 0.919120433159463, "first_rank": 1}}
+{"ids": ["x0", "x1", "x2", "g0", "x4", "x5", "x6", "x7", "x8", "x9"], "need": ["g0", "g1", "g2"], "k": 10, "score": {"need": 3, "page": 10, "found": 1, "cov": 0.3333333333333333, "ndcg": 0.20210734650054757, "density": 0.1, "rq": 0.2516398848181786, "first_rank": 4}}
+{"ids": ["g0", "g1", "x2", "x3", "x4"], "need": ["g0", "g1", "g9"], "k": 2, "score": {"need": 3, "page": 5, "found": 2, "cov": 0.6666666666666666, "ndcg": 1.0, "density": 0.4, "rq": 0.8, "first_rank": 1}}
+{"ids": ["g0", "g0", "x"], "need": ["g0"], "k": 10, "score": {"need": 1, "page": 2, "found": 1, "cov": 1.0, "ndcg": 1.0, "density": 0.5, "rq": 1.0, "first_rank": 1}}
+{"_agg": {"set": "golden", "cases": 11, "k": 10, "cov": 0.7576, "ndcg": 0.4844, "density": 0.1485, "rq": 0.5683, "hit_at_1": 0.2727, "any_found": 0.8182}}

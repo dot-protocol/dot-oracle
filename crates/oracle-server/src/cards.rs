@@ -1,5 +1,5 @@
-//! The global card board: every room's cards, folded the way the AXXIS web board folds them (docs/rooms/, Blaze 2026-09-29: "agents
-//! can't see what is pending on them"). A port of src/lib/project-board.ts + room-task-revisions.mjs + the task contract in AXXIS;
+//! The global card board: every room's cards, folded the way the web client web board folds them (docs/rooms/, the owner 2026-09-29: "agents
+//! can't see what is pending on them"). A port of src/lib/project-board.ts + room-task-revisions.mjs + the task contract in the web client;
 //! crates/oracle-server/tests/cards.rs holds it to a fixture generated from the web code itself (ops/cards_golden.mjs), so the
 //! web page and `GET /cards` cannot disagree. Nothing is written; a card is whatever the signed messages say now.
 //!
@@ -84,10 +84,10 @@ fn list(v: &Value, key: &str, max: usize) -> std::result::Result<Vec<String>, St
     }
 }
 
-/// The task contract (public/vendor/axxis-room-contract.js parseTask), rule for rule.
+/// The task contract (the web client's room contract, parseTask), rule for rule.
 pub fn parse_task(v: &Value, channel: &str) -> std::result::Result<Rev, String> {
     let schema = v.get("schema").and_then(Value::as_str).unwrap_or("");
-    if v.get("channel").and_then(Value::as_str) != Some(channel) || !valid_channel(channel) || !(schema == "room-task/1" || (channel == "astra" && schema == "astra-task/1")) {
+    if v.get("channel").and_then(Value::as_str) != Some(channel) || !valid_channel(channel) || !(schema == "room-task/1" || schema == format!("{channel}-task/1")) {
         return Err("Invalid task schema".into());
     }
     let mut r = Rev {
@@ -570,12 +570,12 @@ pub struct CardFilter {
     pub room: Option<String>,
     /// Declared statuses; `open` stands for queue, in_progress, review and blocked.
     pub status: Option<Vec<String>>,
-    /// Cards in review or blocked whose `unblock` names this seat (`dinesh: what`).
+    /// Cards in review or blocked whose `unblock` names this seat (`agent: what`).
     pub waiting_on: Option<String>,
     pub limit: usize,
 }
 
-/// Does an `unblock` line ("dinesh: push the fix; rocky: merge when green") name the seat?
+/// Does an `unblock` line ("agent: push the fix; agent: merge when green") name the seat?
 pub fn names_seat(unblock: &str, seat: &str) -> bool {
     let seat = seat.to_lowercase();
     unblock.to_lowercase().split([';', ',']).any(|clause| {

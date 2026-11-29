@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""What the rooms get from Oracle (Blaze, 2026-10-08: "when the room is querying Oracle right now, what kind of output
+"""What the rooms get from Oracle (the owner, 2026-10-08: "when the room is querying Oracle right now, what kind of output
 they are getting, what kind of calls they are running ... add logging, measure calls ... we will rank that").
 
 nginx mirrors every request the connectors send to POST /mcp here (`mirror`: the live request is not touched, and this
@@ -9,7 +9,7 @@ the answer is recorded with its time and size: what the room got. A writing tool
 Tokens are used in memory only and never written; a caller is its seat and a short hash of its token.
 
   POST /mirror           nginx's copy of a /mcp request (answers 204 at once; the work happens after)
-  GET  /calls?limit=&after=   newest first, for the AXXIS Search › Calls view (127.0.0.1 only)
+  GET  /calls?limit=&after=   newest first, for a client's Search › Calls view (127.0.0.1 only)
 """
 import hashlib, json, os, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer

@@ -122,7 +122,7 @@ fn marks_of(rows: &[(String, String)]) -> Value {
 }
 
 /// The full item for each of `seqs`, in that order. Rows that are not in the index are left out.
-fn items_for(c: &Connection, seqs: &[i64], include_cargo: bool) -> Result<Vec<Value>> {
+fn items_for(c: &Connection, approved: Option<&crate::cortex::ConceptIndex>, seqs: &[i64], include_cargo: bool) -> Result<Vec<Value>> {
     if seqs.is_empty() {
         return Ok(vec![]);
     }
@@ -194,10 +194,10 @@ fn items_for(c: &Connection, seqs: &[i64], include_cargo: bool) -> Result<Vec<Va
             base.insert(seq, Base { v, id, tags });
         }
     }
-    // Supersession comes from the log's own links, and the original is always kept: who replaced this, who withdrew it, what this replaced.
+    // Supersession comes from the log's own links, and the original is always kept: who replaced this, what this replaced.
     let mut by_name: HashMap<String, Vec<i64>> = HashMap::new();
     {
-        let names: Vec<String> = base.values().flat_map(|b| [format!("supersedes:{}", b.id), format!("archives:{}", b.id)]).collect();
+        let names: Vec<String> = base.values().map(|b| format!("supersedes:{}", b.id)).collect();
         for chunk in names.chunks(400) {
             let holes = vec!["?"; chunk.len()].join(",");
             let mut st = c.prepare(&format!("SELECT name, obs_seq FROM tags WHERE name IN ({holes})"))?;
@@ -230,6 +230,7 @@ fn items_for(c: &Connection, seqs: &[i64], include_cargo: bool) -> Result<Vec<Va
             votes.entry(r.get(0)?).or_default().push(json!({"k": r.get::<_, String>(1)?, "seat": r.get::<_, String>(2)?, "stance": r.get::<_, String>(3)?}));
         }
     }
+    let authority = crate::withdraw::Authority::new(c)?;
     let stale = stale_subjects(c, &base.iter().map(|(seq, b)| (*seq, &b.v, b.tags.as_slice())).collect::<Vec<_>>())?;
     let mut out = Vec::new();
     for seq in seqs {
@@ -240,11 +241,22 @@ fn items_for(c: &Connection, seqs: &[i64], include_cargo: bool) -> Result<Vec<Va
             Some(s) => id_of(c, s)?,
             None => None,
         };
-        let archived_by = match newest(format!("archives:{}", b.id)) {
-            Some(s) => id_of(c, s)?,
-            None => None,
-        };
+        // Withdrawn only by its author, the trust root or the room's owner (crate::withdraw).
+        let archived_by = authority.archived_by(&b.id)?;
         let supersedes: Vec<&str> = b.tags.iter().filter_map(|t| t.strip_prefix("supersedes:")).collect();
+        let go = marks.get(seq).into_iter().flatten().filter(|(react, _)| react == "go").map(|(_, seat)| seat.clone())
+            .find(|seat| crate::store::author_kind_on(c, seat) == "person");
+        let claim_status = if b.tags.iter().any(|t| t == "claim:mint") { crate::standing::claim_status(c, *seq)? } else { None };
+        let author = b.v.get("author").and_then(Value::as_str).unwrap_or("").to_owned();
+        let class = b.v.get("class").and_then(Value::as_str).unwrap_or("").to_owned();
+        let content = b.v.get("content").and_then(Value::as_str).unwrap_or("").to_owned();
+        let signed = b.v.get("signed").and_then(Value::as_bool).unwrap_or(false);
+        let standing = crate::standing::of(&crate::standing::Facts {
+            author: &author, author_kind: crate::store::author_kind_on(c, &author), signed, class: &class, kind: if class == "state" { "state" } else { "" },
+            tags: &b.tags, content: &content, claim_status: claim_status.as_deref(), approved: approved.is_some_and(|a| a.approved.contains(&b.id)),
+            owner_go: go.as_deref(), superseded_by: superseded_by.as_deref(), archived_by: archived_by.as_deref(),
+        });
+        b.v.insert("standing".into(), json!(standing));
         b.v.insert("superseded_by".into(), json!(superseded_by));
         b.v.insert("supersedes".into(), json!(supersedes));
         b.v.insert("archived_by".into(), json!(archived_by));
@@ -271,9 +283,9 @@ fn subject_words(content: &str, tags: &[String]) -> Vec<String> {
     out
 }
 
-/// Blaze, 2026-09-30: "nothing should be guessed". A message that names a subject (by its exact name, or a `ref:`
+/// The owner, 2026-09-30: "nothing should be guessed". A message that names a subject (by its exact name, or a `ref:`
 /// tag) is read with the subject's state as it is NOW when that state was written after the message: the message
-/// may say "P1 waits on Blaze" while the record says it was retired a day ago. "After" is the log order (seq). `stale` lists each such subject:
+/// may say "P1 waits on the owner" while the record says it was retired a day ago. "After" is the log order (seq). `stale` lists each such subject:
 /// {subject, state, owner, id, at}. A state record never flags itself.
 fn stale_subjects(c: &Connection, base: &[(i64, &Map<String, Value>, &[String])]) -> Result<HashMap<i64, Vec<Value>>> {
     let mut words: HashMap<i64, Vec<String>> = HashMap::new();
@@ -337,6 +349,13 @@ fn in_list(field: &str, values: &[String], p: &mut Vec<Sql>) -> String {
 /// `GET /rooms/{ch}/messages`: the whole room, every class unless asked to narrow, newest first (`before`) or oldest first from a seq (`after`).
 /// The same `stale` marks on any list of observations (the `/search` listing ox read and the MCP tools use): each
 /// item needs `seq`, `content` and `tags`.
+/// `standing` on any list of observations (the `/search` listing ox read and the MCP tools use), the way the room pages
+/// carry it (docs/ROOM-INDEX.md "Standing"); each item needs `seq`, `id`, `author`, `envelope`, `kind`, `tags`, `content`.
+pub fn mark_standing(s: &Store, items: &mut [Value]) -> Result<()> {
+    let approved = s.approved_index().ok();
+    s.with_conn(|c| Ok(crate::standing::annotate(c, approved.as_deref(), items)?))
+}
+
 pub fn mark_stale(s: &Store, items: &mut [Value]) -> Result<()> {
     let parts: Vec<(i64, Map<String, Value>, Vec<String>)> = items
         .iter()
@@ -356,6 +375,7 @@ pub fn mark_stale(s: &Store, items: &mut [Value]) -> Result<()> {
 }
 
 pub fn messages(s: &Store, room: &str, q: &PageQ) -> Result<Value> {
+    let approved_all = s.approved_index().ok();
     room_ok(room)?;
     q.check()?;
     let limit = q.limit()?;
@@ -383,7 +403,7 @@ pub fn messages(s: &Store, room: &str, q: &PageQ) -> Result<Value> {
         let mut seqs = seqs_of(c, &sql, p)?;
         let more = seqs.len() as i64 > limit;
         seqs.truncate(limit as usize);
-        let mut items = items_for(c, &seqs, q.include_cargo)?;
+        let mut items = items_for(c, approved_all.as_deref(), &seqs, q.include_cargo)?;
         mark_approved(&mut items, approved.as_deref());
         let last = items.last().and_then(|i| i["seq"].as_i64());
         // Going back, `next_before` is null when the room has nothing older. Going forward the cursor is never null: it is the last seq returned, or the
@@ -401,6 +421,7 @@ pub fn messages(s: &Store, room: &str, q: &PageQ) -> Result<Value> {
 
 /// `GET /rooms/{ch}/threads`: thread rows by their newest message, each with its root item. History-only threads have no row (nothing judged them).
 pub fn threads(s: &Store, room: &str, q: &PageQ) -> Result<Value> {
+    let approved_all = s.approved_index().ok();
     room_ok(room)?;
     q.check()?;
     if q.after.is_some() {
@@ -429,7 +450,7 @@ pub fn threads(s: &Store, room: &str, q: &PageQ) -> Result<Value> {
                 rusqlite::params![room, last],
                 |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, String>(5)?, r.get::<_, Option<String>>(9)?, r.get::<_, Option<String>>(10)?, r.get::<_, Option<String>>(8)?)),
             )?;
-            let mut root = items_for(c, &[row.0], q.include_cargo)?;
+            let mut root = items_for(c, approved_all.as_deref(), &[row.0], q.include_cargo)?;
             mark_approved(&mut root, approved.as_deref());
             let root = root.pop().unwrap_or(Value::Null);
             out.push(json!({"root": root, "state": row.1, "replies": row.2, "last_seq": row.3, "last_ms": row.4,
@@ -446,6 +467,7 @@ pub fn threads(s: &Store, room: &str, q: &PageQ) -> Result<Value> {
 
 /// `GET /threads/{root}`: one thread. `root` is an observation id or a seq. The root comes first, as `root`; the rest is paged newest first.
 pub fn thread(s: &Store, root: &str, q: &PageQ) -> Result<Value> {
+    let approved_all = s.approved_index().ok();
     q.check()?;
     if q.after.is_some() || !q.state.is_empty() || !q.class.is_empty() {
         return Err(bad("a thread page takes before=, limit= and include_cargo= only"));
@@ -459,7 +481,7 @@ pub fn thread(s: &Store, root: &str, q: &PageQ) -> Result<Value> {
         };
         // Any message names its thread: asking for a reply returns the thread it belongs to.
         let root_seq: i64 = c.query_row("SELECT root_seq FROM msg WHERE seq=?1", [root_seq], |r| r.get(0)).map_err(|_| StoreError::NotFound)?;
-        let head = items_for(c, &[root_seq], q.include_cargo)?.pop().ok_or(StoreError::NotFound)?;
+        let head = items_for(c, approved_all.as_deref(), &[root_seq], q.include_cargo)?.pop().ok_or(StoreError::NotFound)?;
         let meta = c
             .query_row(
                 "SELECT t.state, t.replies, t.last_seq, t.last_ms, t.participants, t.settled_word, t.settled_by, \
@@ -483,7 +505,7 @@ pub fn thread(s: &Store, root: &str, q: &PageQ) -> Result<Value> {
         )?;
         let more = seqs.len() as i64 > limit;
         seqs.truncate(limit as usize);
-        let items = items_for(c, &seqs, q.include_cargo)?;
+        let items = items_for(c, approved_all.as_deref(), &seqs, q.include_cargo)?;
         let last = items.last().and_then(|i| i["seq"].as_i64());
         Ok(json!({"root": head, "thread": meta, "items": items, "count": seqs.len(), "limit": limit, "next_before": if more { json!(last) } else { Value::Null }}))
     })
@@ -645,7 +667,7 @@ fn scope_of(q: &SearchQ) -> String {
     scope
 }
 
-/// Where the words are said (Noor, 2026-10-08: "find every Oppenheimer observation across all 79 rooms"): every room
+/// Where the words are said (a seat, 2026-10-08: "find every Oppenheimer observation across all 79 rooms"): every room
 /// with a keyword match under the same words, room, class and author as the page, how many, and the first and last
 /// date (the message's own time, so imported history dates as written). Keyword matches only: a meaning match has no
 /// count. Most matches first; at most 500 rooms.
@@ -677,6 +699,7 @@ pub fn rooms_of(s: &Store, q: &SearchQ) -> Result<Value> {
 }
 
 fn search_page(s: &Store, q: &SearchQ, sem: Option<&crate::semantic::Semantic>) -> Result<Value> {
+    let approved_all = s.approved_index().ok();
     let limit = PageQ { limit: q.limit, ..Default::default() }.limit()?;
     PageQ { class: q.class.clone(), ..Default::default() }.check()?;
     if let Some(r) = &q.room {
@@ -722,6 +745,9 @@ fn search_page(s: &Store, q: &SearchQ, sem: Option<&crate::semantic::Semantic>) 
         // (measured on the canon gold set: 53.3% hit@5 / 61.7% hit@10 against 43.3% / 55.0% for keyword alone).
         let mut engine = String::from("keyword");
         if order == "rank" {
+            if sem.is_some_and(|s| s.windows_loaded() == 0) {
+                engine = "keyword (meaning search unavailable: no indexed windows)".into();
+            }
             if let Some(sem) = sem.filter(|x| x.windows_loaded() > 0) {
                 // One order per query, whatever the page: RRF over the measured window (SIDE keyword + SIDE meaning
                 // candidates), then the remaining keyword hits in bm25 order. Growing the window with offset= would
@@ -783,7 +809,7 @@ fn search_page(s: &Store, q: &SearchQ, sem: Option<&crate::semantic::Semantic>) 
                         let more = page.len() as i64 > limit;
                         let seqs: Vec<i64> = page.iter().take(limit as usize).map(|h| h.0).collect();
                         let score: HashMap<i64, f64> = page.iter().copied().collect();
-                        let mut items = items_for(c, &seqs, q.include_cargo)?;
+                        let mut items = items_for(c, approved_all.as_deref(), &seqs, q.include_cargo)?;
                         let any_expr = format!("{}{scope}", words(&any));
                         for i in &mut items {
                             if let (Some(seq), Some(o)) = (i["seq"].as_i64(), i.as_object_mut()) {
@@ -810,7 +836,7 @@ fn search_page(s: &Store, q: &SearchQ, sem: Option<&crate::semantic::Semantic>) 
         hits.truncate(limit as usize);
         let seqs: Vec<i64> = hits.iter().map(|h| h.0).collect();
         let score: HashMap<i64, f64> = hits.iter().map(|h| (h.0, -h.1)).collect();
-        let mut items = items_for(c, &seqs, q.include_cargo)?;
+        let mut items = items_for(c, approved_all.as_deref(), &seqs, q.include_cargo)?;
         for i in &mut items {
             if let (Some(seq), Some(o)) = (i["seq"].as_i64(), i.as_object_mut()) {
                 o.insert("score".into(), json!(score.get(&seq).copied().unwrap_or(0.0)));

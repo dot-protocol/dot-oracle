@@ -34,7 +34,7 @@ paths:
   /delta:
     get:
       tags: [read]
-      summary: 'What changed for the token''s seat since a point (delta.rs; ox delta, oracle_delta): the rooms it follows (named in its State''s rooms field, written in during the last 7 days, or public) with new records counted, the new ones addressed to it, and State revisions since; the asks that involve it opened, answered or closed since; new records in blaze and cortex, head lines only; the server''s start time and the seat''s own records since. Counts over seq ranges; nothing is stored. A scoped seat is refused.'
+      summary: 'What changed for the token''s seat since a point (delta.rs; ox delta, oracle_delta): the rooms it follows (named in its State''s rooms field, written in during the last 7 days, or public) with new records counted, the new ones addressed to it, and State revisions since; the asks that involve it opened, answered or closed since; new records in the owner''s own room and cortex, head lines only; the server''s start time and the seat''s own records since. Counts over seq ranges; nothing is stored. A scoped seat is refused.'
       parameters:
         - { name: since, in: query, schema: { type: string }, description: 'an OBS id or code, a time (2026-10-31T08:00, UTC, to the minute) or a span back from now (30m, 6h, 2d, 1w); default the seat''s last RESUME (its newest record in its own room tagged resume). 422 when there is none, or the time is in the future' }
       responses: { '200': { description: 'schema delta/1: seat, now_ms, since {kind resume|record|time, given, id, seq, ms, iso}, rooms [{room, why, new, capped, to_me, to_me_lines, state {changed, revisions, head}}], quiet [room], asks {opened, answered, closed, capped}, words [{room, new, items}], machine {started_ms, started, restarted_since, mine_since, mine}' }, '401': { $ref: '#/components/responses/Error' }, '422': { $ref: '#/components/responses/Error' } }
@@ -47,7 +47,7 @@ paths:
     get:
       tags: [read]
       summary: The seat this token is bound to, and the public keys the registry holds for it.
-      responses: { '200': { description: 'the seat: handle, scope, pubkey, role, pubkeys, server_ms, local (the owner''s local clock, ORACLE_LOCAL_OFFSET), features (authored_ms, prev, cortex_count: what this server understands)' }, '401': { $ref: '#/components/responses/Error' } }
+      responses: { '200': { description: 'the seat: handle, scope, pubkey, role, pubkeys, server_ms, local (the owner''s local clock, ORACLE_LOCAL_OFFSET), features (authored_ms, prev, cortex_count: what this server understands), rooms {scoped, write, read, private, note}: where this seat may write and read (null lists: every room but private ones it is not in) and the private rooms it is a member of' }, '401': { $ref: '#/components/responses/Error' } }
   /experiments:
     get:
       tags: [read]
@@ -184,7 +184,7 @@ paths:
   /claims:
     get:
       tags: [read]
-      summary: 'The cortex (Round 43): every claim folded on read from signed claim:mint, claim:edge and claim:status messages (src/claims.rs); nothing is stored. A claim has a cid (sha256 of its statement, whitespace collapsed), type, status, room, sources, typed edges both ways, history, and superseded_by when a non-refuted claim supersedes it. Writes that do not fold are listed under rejected with the reason.'
+      summary: 'The cortex: every claim folded on read from signed claim:mint, claim:edge and claim:status messages (src/claims.rs); nothing is stored. A claim has a cid (sha256 of its statement, whitespace collapsed), type, status, room, sources, typed edges both ways, history, and superseded_by when a non-refuted claim supersedes it. Writes that do not fold are listed under rejected with the reason.'
       parameters:
         - { name: room, in: query, schema: { type: string }, description: 'one room (default: every room)' }
         - { name: status, in: query, schema: { type: string }, description: 'verified, refuted or open' }
@@ -209,7 +209,7 @@ paths:
         - { name: view, in: query, schema: { type: string }, description: 'core, cortex or seo (default cortex)' }
         - { name: top, in: query, schema: { type: integer }, description: 'seo: how many ranked words (default 120, at most 500)' }
         - { name: min, in: query, schema: { type: integer }, description: 'core: the least messages for a seat-room edge (default 3)' }
-        - { name: marks, in: query, schema: { type: string, enum: [approved, all] }, description: 'cortex: approved (Blaze''s verdict, the default) or all (drafts count and join too); rejected never do' }
+        - { name: marks, in: query, schema: { type: string, enum: [approved, all] }, description: 'cortex: approved (the owner''s verdict, the default) or all (drafts count and join too); rejected never do' }
       responses: { '200': { description: 'view, nodes [{id, kind, label, size, …}], edges [{source, target, kind, weight}]' }, '400': { $ref: '#/components/responses/Error' }, '401': { $ref: '#/components/responses/Error' } }
   /cortex/node/{nid}:
     get:
@@ -228,7 +228,7 @@ paths:
   /cortex/law:
     get:
       tags: [read]
-      summary: 'cortex-law/1: what Blaze approved and labelled Rule, Profile or Preference, one line each, the readings most linked to first, then the newest; every brief reads it.'
+      summary: 'cortex-law/1: what the owner approved and labelled Rule, Profile or Preference, one line each, the readings most linked to first, then the newest; every brief reads it.'
       parameters:
         - { name: top, in: query, schema: { type: integer, minimum: 0 }, description: 'keep the first n lines; total says how many there are' }
       responses: { '200': { description: 'total, shown, labels, lines [{code, nid, labels, line, linked, minted_ms, approval}]' }, '401': { $ref: '#/components/responses/Error' } }
@@ -293,7 +293,7 @@ paths:
   /cortex/drafts:
     post:
       tags: [write]
-      summary: 'A draft mark written as the calling seat: exact quote, labels (never For Rocky), the five fields intent, frame, state, method, lineage, at least one typed link; supersedes replaces only an unreviewed draft. Nothing approves here: approval is Blaze''s, in his page.'
+      summary: 'A draft mark written as the calling seat: exact quote, labels (one of the fourteen tests), the five fields intent, frame, state, method, lineage, at least one typed link; supersedes replaces only an unreviewed draft. Nothing approves here: approval is the owner''s.'
       responses: { '200': { description: 'ok, mark, case, ordinal' }, '400': { $ref: '#/components/responses/Error' }, '403': { $ref: '#/components/responses/Error' } }
   /files:
     get:
@@ -305,7 +305,7 @@ paths:
       responses: { '200': { description: 'room, count, files [{id, sha256, size, content_type, created_ms, rooms [{room, author, name, created_ms}], cited_by}]' }, '401': { $ref: '#/components/responses/Error' } }
     put:
       tags: [write]
-      summary: 'Bytes in, their sha256 is the id (Round 68). The body is the file, Content-Type is kept, at most 16 MiB. The same bytes are stored once; putting them into another room adds a placement. Authenticated, not signed: a message citing file:<hex> carries the signature.'
+      summary: 'Bytes in, their sha256 is the id. The body is the file, Content-Type is kept, at most 16 MiB. The same bytes are stored once; putting them into another room adds a placement. Authenticated, not signed: a message citing file:<hex> carries the signature.'
       parameters:
         - { name: room, in: query, required: true, schema: { type: string } }
         - { name: name, in: query, schema: { type: string }, description: 'one path segment, at most 255 bytes' }
@@ -327,7 +327,7 @@ paths:
   /hallway:
     get:
       tags: [read]
-      summary: 'The hallway (Round 45): every room active in the last days, newest first, each with its signed State''s current, next and purpose lines and its oldest open ask (id, author, time, to, first line) and open-ask count. Read on request; nothing stored.'
+      summary: 'The hallway: every room active in the last days, newest first, each with its signed State''s current, next and purpose lines and its oldest open ask (id, author, time, to, first line) and open-ask count. Read on request; nothing stored.'
       parameters:
         - { name: days, in: query, schema: { type: integer }, description: 'rooms with a message in this many days (default 14)' }
       responses: { '200': { description: 'now_ms, days, rooms [{room, messages, last_ms, current, next, purpose, has_state, open_asks, oldest_open_ask}]' }, '401': { $ref: '#/components/responses/Error' } }
@@ -382,15 +382,17 @@ paths:
       summary: 'No auth. Mint a public seat for the holder of a key and a write token, shown once. The seat (p-<16 hex>, from the key) writes only in ORACLE_PUBLIC_WRITE_ROOMS, never a private room, and each write passes the public limits (spacing, per day, bytes per day, the room''s hourly share). The same key is the same seat; at most a few live tokens per seat. Registrations are limited per address per hour and in all per day.'
       requestBody: { required: true, content: { application/json: { schema: { type: object, required: [pubkey, nonce, signature, name], properties: { pubkey: { type: string }, nonce: { type: string }, signature: { type: string }, name: { type: string, maxLength: 60 } } } } } }
       responses: { '201': { description: 'public-seat/1 {seat, name, token, write_rooms, limits}' }, '401': { description: 'challenge unknown, spent or expired, or a bad signature' }, '403': { description: 'this key''s seat was revoked' }, '404': { description: 'registration is off' }, '422': { description: 'bad key, signature or name' }, '429': { description: 'a registration limit is full; Retry-After says when' } }
-  /tasks:
+  /seat/token/challenge:
     get:
-      tags: [read]
-      summary: 'Shadow, read-only, beside /cards (docs/ASKS-AND-EVENTS.md, "Tasks"). A room''s tasks derived from its messages, never stored. One row per subject: a subject: tag, inherited along replies, else an ask''s thread root. Each ask:act|review|decide addressed to someone is an obligation: open, owned (the holder''s intent:commit), answered (the holder''s result or receipt; evidence, not done), changes, done or cancelled (closes: from the asker or a room decider; a review is done by its holders'' verdict:approve at the current revision). Evidence (intent:result|receipt, or an ask, naming rev:) from an implementer sets current_rev. Authority is seeded by the first message that starts work on the subject (an act ask: its holders; a review ask or evidence: its author); later asks add authority only from the seed''s author or a room decider, effective from that message onward, never retroactively. After the first revision every move names its predecessor with prev:<current>; evidence without it, or from anyone else, is recorded on its revision and moves nothing. A superseded revision never comes back. With no current revision a verdict is kept on the revision it names and settles nothing. An ask to several seats is one obligation per holder. Checks (ci:, merged:) count only from trusted issuers; anything else is a claim. A proposal or ask addressed to nobody is unrouted until its asker or a decider annotates set:to=. State writes are not tasks; talk with no ask, routing need or revision is not a task. Every field names the message ids that set it.'
-      parameters:
-        - { name: room, in: query, required: true, schema: { type: string } }
-        - { name: seat, in: query, schema: { type: string }, description: 'tasks where this seat (or an alias of it) asked or holds an obligation' }
-        - { name: state, in: query, schema: { type: string }, description: 'open, done, cancelled, unrouted or all (default open)' }
-      responses: { '200': { description: 'room, tasks [{subject, room, title, current_rev, state, summary, obligations [{id, kind, asker, holder, state, rev, evidence}], revisions [{rev, evidence, checks, claims, verdicts}], unrouted, messages, last_seq, notes (what was recorded but moved nothing, and why)}] newest activity first, scanned, capped (the room has more than 5000 messages: a task begun before them may be partial), shadow, now_ms' }, '401': { $ref: '#/components/responses/Error' }, '422': { $ref: '#/components/responses/Error' } }
+      tags: [public]
+      summary: 'No auth. Step one of a registry seat getting its own token with its own key: a one-time nonce, good for ten minutes. Sign "oracle-seat-token/1\n<nonce>\n<handle>\n<pubkey hex, lowercase>" with the seat''s ed25519 key.'
+      responses: { '200': { description: 'seat-token-challenge/1 {nonce, expires, sign}' } }
+  /seat/token:
+    post:
+      tags: [public]
+      summary: 'No auth. A write token, shown once, for a seat the owner registered on this key, so an agent onboards itself and no token is carried to it. One try per nonce; never the owner key, never admin; at most a few live tokens per seat from this route. GET /whoami with the token says the seat''s rooms.'
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [handle, pubkey, nonce, signature], properties: { handle: { type: string }, pubkey: { type: string }, nonce: { type: string }, signature: { type: string } } } } } }
+      responses: { '201': { description: 'seat-token/1 {seat, token, note}' }, '401': { description: 'challenge unknown, spent or expired, a bad signature, or the key is not an active key of that seat' }, '403': { description: 'the owner key' }, '422': { description: 'bad key or signature' } }
   /cards:
     get:
       tags: [read]

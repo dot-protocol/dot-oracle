@@ -1,4 +1,4 @@
-//! The words that matter in Oracle and the Time Machine, ranked (docs/TERMS.md; Blaze, 2026-10-08: "let's not remove
+//! The words that matter in Oracle and the Time Machine, ranked (docs/TERMS.md; the owner, 2026-10-08: "let's not remove
 //! them, let's hide them, deprioritize them"). It was ops/terms.py; `oracle terms` writes the same file, held to it on
 //! the live stores before the Python was retired.
 //!
@@ -69,8 +69,8 @@ impl Ranker {
         for (room, text) in docs {
             let c = rooms.entry(room).or_default();
             c.n += 1;
-            // The reader's text: an import's CLAUDE-EXPORT header names the import, not the turn (Blaze, 31 Oct 2026: #illuminati's
-            // index read "room blaze claude turn export speaker assistant").
+            // The reader's text: an import's CLAUDE-EXPORT header names the import, not the turn (the owner, 31 Oct 2026: #illuminati's
+            // index read "room owner claude turn export speaker assistant").
             let words = self.words(&crate::store::clean_text(&text));
             let mut seen: HashSet<&str> = HashSet::new();
             for w in &words {

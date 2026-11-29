@@ -282,7 +282,7 @@ pub fn parse_any(c: &[u8]) -> Result<Dot, MicrodotError> {
     }
 }
 
-/// A dot made elsewhere, for import (docs/MICRODOT.md §8; Noor, 31 Oct 2026): the dot and whether its seal holds. The body
+/// A dot made elsewhere, for import (docs/MICRODOT.md §8; a seat, 31 Oct 2026): the dot and whether its seal holds. The body
 /// must still match its `what` hash and the header its layout; only a failed seal is reported instead of refused, so a test
 /// encoder's dot or a demo key's dot can enter Oracle saying exactly what it is. v5 dots are read as `parse_any` reads them.
 pub fn parse_reporting_seal(c: &[u8]) -> Result<(Dot, bool), MicrodotError> {
@@ -639,7 +639,7 @@ pub fn parse_layout(body: &[u8]) -> Option<(Layout, String)> {
 
 /// A composite's canonical bytes over its components (canonical bytes, in order).
 /// Every component must parse under its own version's rule (v3, v4 or v5); a component that does not is refused
-/// as `Component`, never hashed raw (Emmy, 21 Oct 2026: only a dot that parses has an id).
+/// as `Component`, never hashed raw (a seat, 21 Oct 2026: only a dot that parses has an id).
 pub fn pack_composite(
     seed: &[u8; 32],
     components: &[(u8, &[u8])],

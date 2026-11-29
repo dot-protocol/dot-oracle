@@ -13,7 +13,7 @@ fn git(args: &[&str]) -> Option<String> {
 
 /// The commit this binary is built from, stamped as ORACLE_BUILD_COMMIT; `+dirty` when tracked files differ from it.
 /// Rebuilt when the branch moves, not only when HEAD names another branch: `.git/HEAD` reads "ref: refs/heads/dev"
-/// before and after a commit, so watching it alone left the stamp at an old commit (Emmy, run 3's receipt said 3371e63
+/// before and after a commit, so watching it alone left the stamp at an old commit (a seat, run 3's receipt said 3371e63
 /// for a 60af43c binary).
 fn main() {
     let sha = std::env::var("ORACLE_BUILD_COMMIT").ok().or_else(|| {

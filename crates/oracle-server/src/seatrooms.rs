@@ -1,4 +1,4 @@
-//! Seat rooms (Blaze, 22 Oct 2026: a mind that serves a person outside the studio is confined to that person's rooms by Oracle itself, not
+//! Seat rooms (the owner, 22 Oct 2026: a mind that serves a person outside the studio is confined to that person's rooms by Oracle itself, not
 //! by a wrapper and not by its instructions). One owner-signed record, `seat-rooms/1`, under the face `[Seat rooms]` in #oracle, holds the
 //! whole table `{seat: {write: [rooms], read: [rooms]}}`; the newest valid owner record is the table (the trust `seat-alias/1` has). The
 //! store keeps it in its own row (`seat_scope`), not in the room index, so an index that is not built never unscopes anyone.
@@ -62,7 +62,7 @@ pub fn cargo(t: &Table) -> String {
 }
 
 /// The fields of a signed record itself. Everything else on an answer (thread state, counts, summaries, cards, asks, snippets) is
-/// derived, possibly from records in other rooms, so a scoped seat gets only these (Emmy, 22 Oct: a derived field carries no room label).
+/// derived, possibly from records in other rooms, so a scoped seat gets only these (a seat, 22 Oct: a derived field carries no room label).
 pub const RAW: [&str; 13] = ["id", "seq", "channel", "room", "author", "kind", "content", "created_ms", "tags", "cargo", "pubkey", "sig", "envelope"];
 
 /// A scoped seat's view of a list or a single record: only raw records of rooms it may read, only their own fields; pagination kept.

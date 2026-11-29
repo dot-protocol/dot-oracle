@@ -31,7 +31,9 @@ fn oracle() -> Store {
 }
 fn say(s: &Store, who: &str, text: &str, tags: &[&str], ago: i64) -> String {
     let at = NOW - ago;
-    let env = Envelope::sign(&sk(key_of(who)), "core", who, Kind::Say, text, None, tags.iter().map(|t| t.to_string()).collect(), at);
+    // An act to the owner offers options he can click (owner_options.rs).
+    let cargo = tags.contains(&"ask:act").then(|| r#"{"options":["yes","no"]}"#.to_string());
+    let env = Envelope::sign(&sk(key_of(who)), "core", who, Kind::Say, text, cargo, tags.iter().map(|t| t.to_string()).collect(), at);
     s.write(&Principal { handle: who.into(), scope: Scope::Write }, &env, at).unwrap().id
 }
 fn mark(s: &Store, who: &str, id: &str, m: &str, ago: i64) {

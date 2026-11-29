@@ -127,6 +127,7 @@ impl Served {
 
 #[test]
 fn the_world_page_composes_six_bounded_sections_from_signed_heads() {
+    our_site();
     let (f, ids) = seeded();
     let served = serve(f);
     let w = served.get("/world");
@@ -191,4 +192,14 @@ fn the_world_page_composes_six_bounded_sections_from_signed_heads() {
     // A where the brief does not know is refused, naming the forms.
     let bad = served.call("oracle_brief", json!({"where": "moon"}));
     assert!(bad["isError"] == true && bad["content"][0]["text"].as_str().unwrap().contains("me (the default) or world"), "{bad}");
+}
+
+/// This home's site setting, as our own estate has it: the two machine seats and the world's queue room (site.rs; v0.1.1
+/// moved them out of code, and a fresh home names none).
+fn our_site() {
+    oracle_server::site::set(oracle_server::site::Site {
+        machine_seats: vec!["estate".into(), "hustler-book".into()],
+        queue_room: Some("rocky".into()),
+        ..Default::default()
+    });
 }

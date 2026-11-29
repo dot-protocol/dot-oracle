@@ -5,7 +5,7 @@
 //! limit and minute (the fold's 24 h floor drifts by the minute) and fingerprinted by the store's newest sequence, so
 //! any write misses. An acknowledgement moves a seat's cursors without moving the sequence, so each seat carries a
 //! generation: an ack advances it after the store commits, a fill that began under an older generation is refused at
-//! publication, and a lookup never returns an entry from an older generation (Emmy's review, 21 Oct: the ack race).
+//! publication, and a lookup never returns an entry from an older generation (a seat's review, 21 Oct: the ack race).
 //! Same-seat folds take the seat's lane one at a time, so a burst of identical misses is one computation.
 //!
 //! Staleness, stated: a cached answer never lacks a new message (any write moves the sequence and misses) and

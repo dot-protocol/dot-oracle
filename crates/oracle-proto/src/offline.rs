@@ -1,4 +1,4 @@
-//! Offline verification (docs/VERIFY.md; Blaze, 4 Nov 2026, task oracle.offline-verify, before v0.1.0): a record checks
+//! Offline verification (docs/VERIFY.md; the owner, 4 Nov 2026, task oracle.offline-verify, before v0.1.0): a record checks
 //! with no server at all. The reader trusts one thing, the owner's public key, published where the reader can fetch it
 //! (did:web style: a fixed path on the owner's own site). From it, the key log (`GET /keys?history=true`, every event
 //! signed) is replayed with the server's rules, which says which key each seat held at each moment; then each record's
@@ -38,6 +38,15 @@ pub struct KeySpan {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct KeyBook {
     pub seats: BTreeMap<String, Vec<KeySpan>>,
+    /// Events a public (p-) seat signed for itself, which the server accepted in error on 19-20 Nov 2026 and which grant
+    /// nothing: no key of a public seat is ever in the book. Listed so a reader sees them, never skipped silently.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub void: Vec<String>,
+}
+
+/// A public seat's handle (oracle-server publicseats.rs): "p-" and 16 hex digits.
+fn is_public_handle(h: &str) -> bool {
+    h.len() == 18 && h.starts_with("p-") && h[2..].chars().all(|c| c.is_ascii_hexdigit())
 }
 
 impl KeyBook {
@@ -70,11 +79,14 @@ impl KeyBook {
 /// Replay the key log from the owner key, with the server's rules (store.rs apply_key_event): the owner adds seats and
 /// rotates or revokes any seat's keys; a seat may add a key for itself, rotate the key that signed, or revoke its own;
 /// the owner key is rotated, never revoked. One event no valid key signed, or that the rules refuse, fails the whole log:
-/// a log that is not whole proves nothing.
+/// a log that is not whole proves nothing. One exception, which can only take keys away: an event a public (p-) seat signed
+/// with a key the book does not hold is void (listed in `void`, grants nothing), and the owner's revoke of a seat that only
+/// void events named is a no-op.
 pub fn replay(owner: &str, owner_pubkey: &str, events: &[KeyEvent]) -> Result<KeyBook, String> {
     crate::parse_pubkey(owner_pubkey).map_err(|_| "the owner key is not a key".to_string())?;
     let mut book = KeyBook::default();
     book.put(owner, owner_pubkey, "owner", i64::MIN);
+    let mut voided = std::collections::BTreeSet::new();
     for (n, ev) in events.iter().enumerate() {
         let at = ev.ts_ms;
         let fail = |why: &str| Err(format!("key event {} ({} {} by {}): {why}", n + 1, ev.action.as_str(), ev.handle, ev.signer));
@@ -82,6 +94,11 @@ pub fn replay(owner: &str, owner_pubkey: &str, events: &[KeyEvent]) -> Result<Ke
             return fail("malformed");
         }
         let Some(signer) = book.active(&ev.signer, at).into_iter().find(|s| verify_sig(&s.pubkey, &ev.signing_bytes(), &ev.sig).is_ok()).cloned() else {
+            if is_public_handle(&ev.signer) && book.seats.get(&ev.signer).is_none_or(|v| v.is_empty()) {
+                book.void.push(format!("key event {} ({} {} by {})", n + 1, ev.action.as_str(), ev.handle, ev.signer));
+                voided.insert(ev.handle.clone());
+                continue;
+            }
             return fail("no key the signer held at that moment signed it");
         };
         let is_owner = signer.role == "owner";
@@ -102,6 +119,15 @@ pub fn replay(owner: &str, owner_pubkey: &str, events: &[KeyEvent]) -> Result<Ke
                     return fail("only the owner or the seat itself");
                 }
                 if target.is_empty() {
+                    if is_owner && ev.action == KeyAction::Revoke && voided.contains(&ev.handle) {
+                        continue;
+                    }
+                    // A public seat that joined before joins wrote key events holds no key in the log; the owner
+                    // revoking it removes nothing, so it is recorded as void, not a broken log (live event 1001).
+                    if is_owner && ev.action == KeyAction::Revoke && is_public_handle(&ev.handle) {
+                        book.void.push(format!("key event {} ({} {} by {})", n + 1, ev.action.as_str(), ev.handle, ev.signer));
+                        continue;
+                    }
                     return fail("the seat holds no key");
                 }
                 if ev.action == KeyAction::Revoke {
@@ -209,6 +235,48 @@ mod tests {
         assert!(replay("ada", &pubkey_hex(&owner), &[add_bob.clone(), seat_adds]).is_err(), "a seat adds only for itself");
         let ok = replay("ada", &pubkey_hex(&owner), &[add_bob]);
         assert!(ok.is_ok(), "negative control: the owner's own add replays");
+    }
+
+    #[test]
+    fn a_public_seats_self_signed_events_are_void_and_grant_nothing() {
+        // 19-20 Nov 2026: p- seats wrote self-signed adds and a rotate into the live log; the owner revoked them on 24 Nov.
+        let (owner, stranger, other) = (key(1), key(7), key(8));
+        let p = "p-0123456789abcdef";
+        let add = KeyEvent::sign(&stranger, p, KeyAction::Add, p, &pubkey_hex(&stranger), 1_000);
+        let rot = KeyEvent::sign(&stranger, p, KeyAction::Rotate, p, &pubkey_hex(&other), 1_500);
+        let revoke = KeyEvent::sign(&owner, "ada", KeyAction::Revoke, p, "", 2_000);
+        let book = replay("ada", &pubkey_hex(&owner), &[add, rot, revoke]).unwrap();
+        assert_eq!(book.void.len(), 2);
+        assert!(!book.held(p, &pubkey_hex(&stranger), 1_200) && !book.held(p, &pubkey_hex(&other), 1_800), "a void event grants nothing");
+        // Not a way around the rule for anyone else: a forged event by a named seat still fails the whole log.
+        let forged = KeyEvent::sign(&stranger, "eve", KeyAction::Add, "eve", &pubkey_hex(&stranger), 1_000);
+        assert!(replay("ada", &pubkey_hex(&owner), &[forged]).is_err());
+        // Nor can a public seat add for someone else and have it count.
+        let for_bob = KeyEvent::sign(&stranger, p, KeyAction::Add, "bob", &pubkey_hex(&other), 1_000);
+        let book = replay("ada", &pubkey_hex(&owner), &[for_bob]).unwrap();
+        assert!(!book.held("bob", &pubkey_hex(&other), 1_500));
+        // An owner revoke of a named seat that holds no key still fails: a gap in the log, not a public seat.
+        let stray = KeyEvent::sign(&owner, "ada", KeyAction::Revoke, "carol", "", 2_000);
+        assert!(replay("ada", &pubkey_hex(&owner), &[stray]).is_err());
+    }
+
+    #[test]
+    fn the_owner_revoking_a_keyless_public_seat_is_void_not_a_broken_log() {
+        // 25 Nov 2026, live key event 1001: Blaze revoked p-f5e61f4dec88e468, a public seat that joined before joins wrote
+        // key events, so it never held a key in the log. Revoking nothing changes nothing; the published key file had
+        // failed to export every 15 minutes since (Ostrom's sweep, 27 Nov).
+        let owner = key(1);
+        let p = "p-fedcba9876543210";
+        let revoke = KeyEvent::sign(&owner, "ada", KeyAction::Revoke, p, "", 2_000);
+        let book = replay("ada", &pubkey_hex(&owner), &[revoke]).expect("a keyless public seat's revoke replays");
+        assert_eq!(book.void.len(), 1, "recorded as void");
+        // Only the owner: the seat itself, or anyone else, revoking a keyless public seat is still a broken log.
+        let by_stranger = KeyEvent::sign(&key(7), p, KeyAction::Revoke, p, "", 2_000);
+        let book = replay("ada", &pubkey_hex(&owner), &[by_stranger]).unwrap();
+        assert_eq!(book.void.len(), 1, "a public seat's own unsigned-for event is void as before");
+        // Only a revoke: an owner rotate of a keyless public seat still fails.
+        let rot = KeyEvent::sign(&owner, "ada", KeyAction::Rotate, p, &pubkey_hex(&key(8)), 2_000);
+        assert!(replay("ada", &pubkey_hex(&owner), &[rot]).is_err());
     }
 
     #[test]

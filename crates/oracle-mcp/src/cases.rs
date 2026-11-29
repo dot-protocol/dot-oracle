@@ -1,15 +1,15 @@
-//! Brain cases through the cortex (Blaze, 28 Oct 2026: "give Noor the tools to read brain cases and draft marks and update your
+//! Brain cases through the cortex (the owner, 28 Oct 2026: "give a seat the tools to read brain cases and draft marks and update your
 //! marks"; "approval will be by me"; "everything we are building with marks, searchable and linked in the Oracle MCP cortex tool").
 //! The chats and their marks live in the Time Machine's cases store on core (docs/BRAIN-CASES.md); oracle-server reads them for an
 //! allowed seat (`GET /cortex/cases`, `GET /cortex/case/<n>`) and writes a draft as that seat (`POST /cortex/drafts`). A draft
-//! carries the five fields, intent, frame, state, method and lineage, and waits for Blaze; there is no approve here. `ox case` and
+//! carries the five fields, intent, frame, state, method and lineage, and waits for the owner; there is no approve here. `ox case` and
 //! the MCP `oracle_cortex` ops `cases`, `case` and `draft` are this one code.
 
-use crate::marks::{parse_link, LABELS};
+use crate::marks::{parse_link, LABELS, PUBLIC_LABELS};
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
-/// The five fields every draft carries (Blaze, 28 Oct 2026: "intent frame state method lineage").
+/// The five fields every draft carries (the owner, 28 Oct 2026: "intent frame state method lineage").
 pub const FIELDS: [&str; 5] = ["intent", "frame", "state", "method", "lineage"];
 
 /// The server path for a read: `cases` (the chats, filtered by `which`: To do, drafted, reviewed ...) or `case` (one chat whole).
@@ -31,7 +31,8 @@ pub fn path(op: &str, a: &Value) -> Result<String> {
             if n.is_empty() || n.len() > 64 || !n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
                 bail!("n is a chat number (146) or a conversation id");
             }
-            Ok(format!("/cortex/case/{n}"))
+            // A blind read leaves the marks, their verdicts and the drafter's note on the server (a seat's calibration, 21 Nov 2026).
+            Ok(if a["blind"].as_bool().unwrap_or(false) { format!("/cortex/case/{n}?blind=1") } else { format!("/cortex/case/{n}") })
         }
         _ => bail!("op is cases or case"),
     }
@@ -50,11 +51,11 @@ pub fn draft(a: &Value) -> Result<Value> {
     }
     let labels = list("labels");
     if labels.is_empty() {
-        bail!("a draft needs at least one label: {}", LABELS[..16].join(", "));
+        bail!("a draft needs at least one label: {}", LABELS[..PUBLIC_LABELS].join(", "));
     }
     for l in &labels {
-        if l == "For Rocky" || !LABELS.contains(&l.as_str()) {
-            bail!("label {l:?} is not one of {}", LABELS[..16].join(", "));
+        if !LABELS[..PUBLIC_LABELS].contains(&l.as_str()) {
+            bail!("label {l:?} is not one of {}", LABELS[..PUBLIC_LABELS].join(", "));
         }
     }
     let mut fields = serde_json::Map::new();
@@ -120,6 +121,10 @@ pub fn text(op: &str, v: &Value) -> String {
                 out.push_str(m["text"].as_str().unwrap_or(""));
                 out.push('\n');
             }
+            if v["blind"].as_bool().unwrap_or(false) {
+                out.push_str("\n── MARKS hidden: a blind read carries no marks, verdicts or drafter's note\n");
+                return out;
+            }
             let marks = v["marks"].as_array().cloned().unwrap_or_default();
             out.push_str(&format!("\n── MARKS ({})\n", marks.len()));
             for k in &marks {
@@ -129,7 +134,7 @@ pub fn text(op: &str, v: &Value) -> String {
                 out.push_str(&format!("m{}  by {}  [{}]  {}  case={}{}\n  «{}»\n", k["id"], k["by"].as_str().unwrap_or("?"), labels.join(" + "), verdict,
                                       k["case_key"].as_str().unwrap_or("?"), k["msg"].as_str().map(|m| format!(" msg={m}")).unwrap_or_default(), short(k["quote"].as_str().unwrap_or(""), 200)));
                 if let Some(t) = k["review"]["text"].as_str().filter(|t| !t.is_empty()) {
-                    out.push_str(&format!("  Blaze: {t}\n"));
+                    out.push_str(&format!("  owner: {t}\n"));
                 }
                 out.push_str(&format!("  {}\n", short(k["note"].as_str().unwrap_or(""), 400)));
                 if !links.is_empty() {
@@ -137,7 +142,7 @@ pub fn text(op: &str, v: &Value) -> String {
                 }
             }
         }
-        _ => out.push_str(&format!("drafted m{} on case {} (#{}), held for Blaze's verdict\n", v["mark"], v["case"].as_str().unwrap_or("?"), v["ordinal"])),
+        _ => out.push_str(&format!("drafted m{} on case {} (#{}), held for the owner's verdict\n", v["mark"], v["case"].as_str().unwrap_or("?"), v["ordinal"])),
     }
     out
 }
@@ -181,6 +186,15 @@ mod tests {
         assert_eq!(path("case", &json!({"n": 146})).unwrap(), "/cortex/case/146");
         assert_eq!(path("case", &json!({"n": "#146"})).unwrap(), "/cortex/case/146");
         assert!(path("case", &json!({"n": "../api/marks"})).is_err());
+        assert_eq!(path("case", &json!({"n": 131, "blind": true})).unwrap(), "/cortex/case/131?blind=1");
+        assert_eq!(path("case", &json!({"n": 131, "blind": false})).unwrap(), "/cortex/case/131");
         assert_eq!(path("cases", &json!({"which": "drafted", "limit": 5})).unwrap(), "/cortex/cases?limit=5&state=drafted");
+    }
+
+    #[test]
+    fn a_blind_read_says_the_marks_are_hidden_instead_of_listing_none() {
+        let t = text("case", &json!({"n": 131, "conversation": "c", "prompts": 1, "state": "reviewed", "blind": true, "messages": [], "marks": []}));
+        assert!(t.contains("MARKS hidden"), "{t}");
+        assert!(!t.contains("MARKS (0)"), "a blind read must not look like a chat with no marks: {t}");
     }
 }

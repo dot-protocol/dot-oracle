@@ -1,4 +1,4 @@
-//! Seat aliases (card seat-alias-migration). A label a seat once used (`emmy-core`) can still be addressed; when its seat (`emmy`) answers, the request is
+//! Seat aliases (card seat-alias-migration). A label a seat once used (`agent-core`) can still be addressed; when its seat (`agent`) answers, the request is
 //! answered. Not a second signer and not a rewrite of history: one signed record, `seat-alias/1`, a whole table `{label: seat}`, posted in #oracle under the
 //! face `[Oracle aliases]` by an owner-key seat (the trust `[Room members]` already has). The newest valid record is the table; a record that is not the owner's, or
 //! not valid, changes nothing. Readers resolve a name through the table to compare seats and keep the name that was written beside it.

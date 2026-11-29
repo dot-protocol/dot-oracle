@@ -13,7 +13,7 @@
 //!   closes:<id>            answers or resolves it
 //!   supersedes:<id>        replaces it
 //!   archives:<id>          take it out of the view (the ledger keeps it; only a human deletes)
-//!   ask:<none|read|reply|act|decide|review>  the outcome the author needs (Emmy, 2026-09-22); decide
+//!   ask:<none|read|reply|act|decide|review>  the outcome the author needs (a seat, 2026-09-22); decide
 //!                          carries cargo `options` and is answered with `choice:<n>`, review points
 //!                          at a `ref:`; without it a
 //!                          question or proposal asks for a reply and everything else asks nothing
@@ -37,7 +37,7 @@ pub enum Intent {
     Proposal,
     /// A call that was made. Stays until something supersedes it.
     Decision,
-    /// Something was found, with its evidence (Jobs and Bobby, 2026-09-27: "result = found with
+    /// Something was found, with its evidence (Jobs and a seat, 2026-09-27: "result = found with
     /// evidence, receipt = shipped with id"). Ambient, and it moves an asked thread to researched.
     Result,
     /// Proof that something shipped: an id, a hash, a deploy. Ambient.
@@ -190,7 +190,20 @@ pub fn ask_of(tags: &[String], intent: Intent) -> Ask {
 pub fn choice_of(tags: &[String]) -> Option<u32> {
     tag_value(tags, "choice:")?.parse::<u32>().ok().filter(|n| (1..=MAX_OPTIONS as u32).contains(n))
 }
+/// `picks:<a,b,…>` or `picks:none` — which boxes a reply ticked on a tick-box decide (cargo `multi: true`): option numbers
+/// (1 to [`MAX_MULTI_OPTIONS`]), strictly ascending; `none` is an answer that ticks nothing. One single-valued tag, so the
+/// order of tags never carries meaning.
+pub fn picks_of(tags: &[String]) -> Option<Vec<u32>> {
+    let raw = tag_value(tags, "picks:")?;
+    if raw == "none" {
+        return Some(Vec::new());
+    }
+    let list: Vec<u32> = raw.split(',').map(|n| n.parse::<u32>().ok().filter(|n| (1..=MAX_MULTI_OPTIONS as u32).contains(n))).collect::<Option<_>>()?;
+    (!list.is_empty() && list.windows(2).all(|w| w[0] < w[1])).then_some(list)
+}
 pub const MIN_OPTIONS: usize = 2;
+/// A tick-box decide (cargo `multi: true`) may offer more: a list to tick, not one to pick from.
+pub const MAX_MULTI_OPTIONS: usize = 12;
 pub const MAX_OPTIONS: usize = 6;
 pub const MAX_OPTION_LEN: usize = 80;
 
@@ -237,6 +250,9 @@ pub struct Verdict {
     /// For `ask:decide`: the option (1-based) the earliest reply that picked one chose, by `choice:<n>`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub choice: Option<u32>,
+    /// For a tick-box decide: the boxes the earliest reply carrying `picks:` ticked (empty: it ticked none).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub picks: Option<Vec<u32>>,
     /// Where intent/ask came from: the author's own tags, or an annotation (its id). A person's
     /// annotation outranks a model's (`set:by=model`); the author always outranks both.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -244,7 +260,7 @@ pub struct Verdict {
     /// The classifier looked and could not say: stated, never silent.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub unclassified: bool,
-    /// The message's items (Blaze, 2026-09-22: "a reply is a state change, not a receipt"). Declared
+    /// The message's items (the owner, 2026-09-22: "a reply is a state change, not a receipt"). Declared
     /// by the author's own `item:<k>=<kind>` tags or by an annotation's; moved by a later reply's or
     /// annotation's `item:<k>=<state>` tag. `accepted` counts only from the message's author.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -279,9 +295,12 @@ pub struct Verdict {
 }
 
 /// The one seat whose model annotations may say whom a message is for (`set:to=`). Any other model's `set:to=` addresses nobody: a classifier that tagged
-/// nearly every message `to=blaze` put other seats' notes on his list (2026-09-29). The thread observer reads whole threads before it says whom one is for
-/// (Blaze, Rocky, 2026-09-30). The list is code, not configuration, so every reader and every reindex agrees.
-pub const OBSERVER_SEATS: [&str; 1] = ["dinesh"];
+/// nearly every message `to=owner` put other seats' notes on his list (2026-09-29). The thread observer reads whole threads before it says whom one is for
+/// (2026-09-30). The list is the site's `observer_seats` (site.rs), read from the home when its store opens, so every reader
+/// and every reindex of one home agrees; a fresh home names none.
+fn observer(author: &str) -> bool {
+    crate::site::is_observer(author)
+}
 
 /// What a `done` word means to the fold. `answered` and `open` are true or false by the replies, so they are not verdicts here.
 pub const DONE_WORDS: [&str; 7] = ["open", "answered", "settled", "stale", "superseded", "acked", "none"];
@@ -364,7 +383,7 @@ pub fn place_items(items: &mut [ItemState]) {
         };
     }
 }
-/// Maps (Blaze, 2026-10-02: "maps are integral to our enterprise"): beside what was asked, the four kinds of session a
+/// Maps (the owner, 2026-10-02: "maps are integral to our enterprise"): beside what was asked, the four kinds of session a
 /// decision needs (research, prototype, grill, task) and the map's own destination.
 pub const ITEM_KINDS: [&str; 10] =
     ["requirement", "question", "ask", "decision", "complaint", "research", "prototype", "grill", "task", "destination"];
@@ -410,7 +429,7 @@ fn tag_value<'a>(tags: &'a [String], prefix: &str) -> Option<&'a str> {
     tags.iter().find_map(|t| t.strip_prefix(prefix))
 }
 
-/// A STATE UPDATE, not a message (Blaze, 2026-09-27: "a state update on a message is not a
+/// A STATE UPDATE, not a message (the owner, 2026-09-27: "a state update on a message is not a
 /// message"). Written as envelope kind `annotate`, which the store only accepts with an
 /// `annotates:<id>` tag; says written before that kind existed carry the same tag, so the tag is
 /// the whole test and the ledger is never rewritten. A state update is never a root, a thread
@@ -421,9 +440,9 @@ pub fn is_state_update(tags: &[String]) -> bool {
 }
 
 /// THE MARKS (MESSAGE-UNIVERSE §3, Nadia 2026-09-27): seen · go · like · no; and what a seat did with an ask
-/// addressed to it (Blaze, 2026-10-10: "you can mark it read, mark it acknowledged, archive it, mark done … every
+/// addressed to it (the owner, 2026-10-10: "you can mark it read, mark it acknowledged, archive it, mark done … every
 /// time you pull inbox you should not get the same ask"): ack (I have it, stop asking) · stuck (I cannot move it) ·
-/// done (I did it) · later (not now; back by itself at `until:<ms>`, Blaze 2026-10-23). A mark is one seat's: it moves
+/// done (I did it) · later (not now; back by itself at `until:<ms>`, the owner 2026-10-23). A mark is one seat's: it moves
 /// the ask on that seat's list, not on anyone else's.
 pub const MARKS: [&str; 8] = ["seen", "go", "like", "no", "ack", "stuck", "done", "later"];
 
@@ -437,7 +456,7 @@ fn mark_named(v: &str) -> Option<&'static str> {
 }
 
 /// `Some("go")` for a mark written the legacy way: a say replying with `react:<mark>`
-/// (AXXIS dev f95684b0). A mark is a reply in the ledger and nothing in a thread: it is not
+/// (the web client dev f95684b0). A mark is a reply in the ledger and nothing in a thread: it is not
 /// counted in `replies`, never answers an ask, and folds onto its target as `marks`.
 pub fn reaction_of(tags: &[String]) -> Option<&'static str> {
     tags.iter().filter_map(|t| t.strip_prefix("react:")).find_map(mark_named)
@@ -520,7 +539,7 @@ pub fn judge_in_with<'a>(items: &'a [Item<'a>], now_ms: i64, roots: &[String], a
     let by_id: HashMap<&str, &Item<'a>> = items.iter().map(|i| (i.id, i)).collect();
     let (mut resolved, mut replies) = (HashMap::new(), HashMap::<&str, u32>::new());
     // Annotations (`annotates:<id>` + `set:k=v` tags) fill what the author left blank. Rank: a
-    // person's annotation over a model's, then the newest. Emmy, 2026-09-22: never an edit, always
+    // person's annotation over a model's, then the newest. A seat, 2026-09-22: never an edit, always
     // a message with a why; the author's own tags cannot be overridden by anyone.
     let mut notes: HashMap<&str, Vec<&Item<'a>>> = HashMap::new();
     for item in items {
@@ -530,19 +549,19 @@ pub fn judge_in_with<'a>(items: &'a [Item<'a>], now_ms: i64, roots: &[String], a
             }
         }
     }
-    // People first; among models the observer seat's, whatever the age (Rocky, 2026-09-30: another classifier running in the same threads would otherwise
+    // People first; among models the observer seat's, whatever the age (a seat, 2026-09-30: another classifier running in the same threads would otherwise
     // overwrite its verdicts, newest wins); then the newest.
     let rank = |a: &Item<'a>| {
         let model = a.tags.iter().any(|t| t == "set:by=model");
-        (!model, model && OBSERVER_SEATS.contains(&a.author), a.created_ms)
+        (!model, model && observer(a.author), a.created_ms)
     };
     let pick = |target: &str, key: &str| -> Option<(String, String)> {
         let mut best: Option<(&Item<'a>, String)> = None;
         for a in notes.get(target)? {
             // A model may classify what a message is; it may not say whom it is for. A classifier that tags nearly every
-            // message `set:to=blaze` put an author's own note to another seat on his list (2026-09-29): a message is
+            // message `set:to=owner` put an author's own note to another seat on his list (2026-09-29): a message is
             // addressed by its own `to:` or an @mention, or by a person's annotation.
-            if key == "to" && a.tags.iter().any(|t| t == "set:by=model") && !OBSERVER_SEATS.contains(&a.author) {
+            if key == "to" && a.tags.iter().any(|t| t == "set:by=model") && !observer(a.author) {
                 continue;
             }
             let prefix = format!("set:{key}=");
@@ -554,7 +573,7 @@ pub fn judge_in_with<'a>(items: &'a [Item<'a>], now_ms: i64, roots: &[String], a
         }
         best.map(|(a, v)| (a.id.to_owned(), v))
     };
-    // The author changing their own mind (Bobby, 2026-09-30: `set:ask=none` on his own `ask:reply` signed twice and
+    // The author changing their own mind (a seat, 2026-09-30: `set:ask=none` on his own `ask:reply` signed twice and
     // changed nothing). "The author's own tags win" guards the author against everyone ELSE; the author's own later
     // annotation, newest first, outranks the author's original tag.
     let pick_own = |target: &str, key: &str| -> Option<(String, String)> {
@@ -567,8 +586,8 @@ pub fn judge_in_with<'a>(items: &'a [Item<'a>], now_ms: i64, roots: &[String], a
     };
     // The earliest later message pointing at a target, by reply or close: who answered it first.
     let mut first_answer: HashMap<&str, (i64, &str)> = HashMap::new();
-    // An author's own follow-up does not answer its own ask (2026-10-10: Noor's Round 47 "answered" Round 46 to Rocky
-    // and Emmy, and the room read it as answered while neither had replied). It is still a reply in the thread.
+    // An author's own follow-up does not answer its own ask (2026-10-10: a seat's an earlier review "answered" an earlier review to a seat
+    // and a seat, and the room read it as answered while neither had replied). It is still a reply in the thread.
     let author_of: HashMap<&str, &str> = items.iter().map(|i| (i.id, i.author)).collect();
     let mut note_answer = |target: &'a str, item: &Item<'a>| {
         if target == item.id || at.get(target).is_some_and(|t| *t > item.created_ms) {
@@ -648,8 +667,8 @@ pub fn judge_in_with<'a>(items: &'a [Item<'a>], now_ms: i64, roots: &[String], a
     let mut declared: HashMap<&str, Vec<Decl>> = HashMap::new(); // target → its declared items
     type Move<'a> = (i64, String, &'static str, &'a str, &'a str); // (at, k, state, mover author, mover id)
     let mut moves: HashMap<&str, Vec<Move>> = HashMap::new(); // target → moves
-    // A seat that classifies a message again REPLACES its items (Blaze, 2026-09-27: his message carried R1–R4 from
-    // Wags's second pass beside Q1, C1, Q2 from the first). Per (message, seat), only the newest annotation that
+    // A seat that classifies a message again REPLACES its items (the owner, 2026-09-27: his message carried R1–R4 from
+    // A seat's second pass beside Q1, C1, Q2 from the first). Per (message, seat), only the newest annotation that
     // declares items declares them.
     let mut newest_decl: HashMap<(&str, &str), (i64, &str)> = HashMap::new();
     for item in items {
@@ -766,8 +785,8 @@ pub fn judge_in_with<'a>(items: &'a [Item<'a>], now_ms: i64, roots: &[String], a
             let intent = intent_of(item.tags);
             let replies = replies.get(item.id).copied().unwrap_or(0);
             // An ask its author declared (reply, act, decide, review) is never ambient, whatever the intent, and has no
-            // fuse unless the author set one with `ttl:` (Blaze, 2026-10-10: "it should not be a cutoff … if it's remaining
-            // open, it should stab you every time"). Noor's rounds are results that ask for a reply; judged ambient, they
+            // fuse unless the author set one with `ttl:` (the owner, 2026-10-10: "it should not be a cutoff … if it's remaining
+            // open, it should stab you every time"). A seat's rounds are results that ask for a reply; judged ambient, they
             // reached no list. Notes and status lines keep their short life.
             let declared_ask = tag_value(item.tags, "ask:").and_then(Ask::parse).is_some_and(|a| a != Ask::None);
             let (state, by) = match resolved.get(item.id) {
@@ -798,7 +817,7 @@ pub fn judge_in_with<'a>(items: &'a [Item<'a>], now_ms: i64, roots: &[String], a
             let by_ms = by_of(item.tags);
             let answered_by = first_answer.get(item.id).map(|(_, id)| (*id).to_owned());
             // Deciders for THIS message: the room's roots and any seat it names with `to:`.
-            // `to:` may be a list (`to:blaze,kepler`): each name is a seat.
+            // `to:` may be a list (`to:owner,agent`): each name is a seat.
             let named: Vec<&str> = item
                 .tags
                 .iter()
@@ -814,7 +833,7 @@ pub fn judge_in_with<'a>(items: &'a [Item<'a>], now_ms: i64, roots: &[String], a
                 named.iter().map(|x| (*x).to_owned()).collect()
             };
             // The option a decide-ask was answered with: the earliest direct reply carrying `choice:<n>`.
-            let choice = if ask == Ask::Decide {
+            let choice = if matches!(ask, Ask::Decide | Ask::Act) {
                 children
                     .get(item.id)
                     .into_iter()
@@ -823,6 +842,18 @@ pub fn judge_in_with<'a>(items: &'a [Item<'a>], now_ms: i64, roots: &[String], a
                     .filter_map(|c| choice_of(c.tags).map(|n| (c.created_ms, n)))
                     .min_by_key(|(ms, _)| *ms)
                     .map(|(_, n)| n)
+            } else {
+                None
+            };
+            let picks = if ask == Ask::Decide {
+                children
+                    .get(item.id)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|c| by_id.get(c))
+                    .filter_map(|c| picks_of(c.tags).map(|p| (c.created_ms, p)))
+                    .min_by_key(|(ms, _)| *ms)
+                    .map(|(_, p)| p)
             } else {
                 None
             };
@@ -836,7 +867,7 @@ pub fn judge_in_with<'a>(items: &'a [Item<'a>], now_ms: i64, roots: &[String], a
                 for (ms, r, who, id) in &list {
                     reacted.add(r, who);
                     // A mark that names items (`item:D5=dropped`) settles those items only, never the message
-                    // (Blaze's ✓ D1–D4 and ✕ D5 read "declined" as a whole, 2026-09-27).
+                    // (the owner's ✓ D1–D4 and ✕ D5 read "declined" as a whole, 2026-09-27).
                     if let Some(ks) = mark_items.get(id) {
                         let all = declared.get(item.id).is_some_and(|d| d.iter().all(|(k, _, _)| ks.contains(k.as_str())));
                         if !all {
@@ -889,6 +920,7 @@ pub fn judge_in_with<'a>(items: &'a [Item<'a>], now_ms: i64, roots: &[String], a
                     overdue,
                     to,
                     choice,
+                    picks,
                     classified_by,
                     unclassified,
                     items: item_states,
@@ -1160,7 +1192,7 @@ impl View {
     }
 }
 
-/// What a room thread IS, so one server answers every view (Blaze, 2026-09-21: "all filters have
+/// What a room thread IS, so one server answers every view (the owner, 2026-09-21: "all filters have
 /// separate, separate things you are hand rolling randomly; that is causing all the chaos").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -1213,7 +1245,7 @@ pub fn kind_of(
     }
 }
 
-/// `@name` as a whole word (so `@hustler-book` does not mention `@hustler`).
+/// `@name` as a whole word (so `@trading-book` does not mention `@trading`).
 fn mentions(text: &str, name: &str) -> bool {
     let needle = format!("@{name}");
     text.match_indices(&needle).any(|(i, _)| {
@@ -1229,7 +1261,7 @@ fn mentions(text: &str, name: &str) -> bool {
 /// `needs_answer` is earned by an ask (a question, a proposal, an `ask:` of reply/act) that nobody
 /// has answered, or by a thread whose replies are still pending — whoever wrote it. `quiet` is
 /// simply "no replies". A person's note that asks nothing is quiet, not owed an answer
-/// (Blaze, 2026-09-22: the room said 38 needed answers and he could not see why).
+/// (the owner, 2026-09-22: the room said 38 needed answers and he could not see why).
 pub fn bucket_of(root_state: State, card: &Card, root: Option<&Verdict>) -> &'static str {
     let unanswered_ask = root.is_some_and(|v| {
         matches!(v.ask, Ask::Reply | Ask::Act) && v.answered_by.is_none() && v.settled.is_none()
@@ -1988,7 +2020,7 @@ mod tests {
             tags: &tags,
         };
         let mut c = card(&root, State::Open, &[]);
-        let asked = Verdict { state: State::Open, intent: Intent::Question, by: None, replies: 0, ask: Ask::Reply, by_ms: None, answered_by: None, overdue: false, to: Vec::new(), choice: None, classified_by: None, unclassified: false, items: Vec::new(), fold: None, marks: Marks::default(), settled: None, settled_by: None, settled_at: None, done: None, done_by: None, done_at: None };
+        let asked = Verdict { state: State::Open, intent: Intent::Question, by: None, replies: 0, ask: Ask::Reply, by_ms: None, answered_by: None, overdue: false, to: Vec::new(), choice: None, picks: None, classified_by: None, unclassified: false, items: Vec::new(), fold: None, marks: Marks::default(), settled: None, settled_by: None, settled_at: None, done: None, done_by: None, done_at: None };
         let answered = Verdict { answered_by: Some("x".into()), ..asked.clone() };
         let note = Verdict { intent: Intent::Note, ask: Ask::None, ..asked.clone() };
         c.status = "waiting";
@@ -2032,6 +2064,12 @@ mod tests {
         let plain = tags(&["ask:reply"]);
         let v = judge(&[item("p", "rocky", 6, &plain), item("e", "blaze", 4, &early)], T0);
         assert_eq!(v["p"].choice, None);
+        // Tick boxes: one `picks:` tag, ascending numbers or `none`; the earliest reply that carries one is the answer.
+        assert_eq!(picks_of(&tags(&["picks:1,3"])), Some(vec![1, 3]));
+        assert_eq!(picks_of(&tags(&["picks:none"])), Some(vec![]));
+        for bad in ["picks:3,1", "picks:1,1", "picks:0", "picks:13", "picks:", "picks:a"] {
+            assert_eq!(picks_of(&tags(&[bad])), None, "{bad}");
+        }
     }
 
     #[test]

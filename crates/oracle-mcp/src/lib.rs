@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]   // the tool list is one json! literal; it outgrew the default 128 (21 Nov 2026)
 #![forbid(unsafe_code)]
 
 //! The Oracle's MCP tools, written once and served through two doors.
@@ -9,7 +10,7 @@
 //!
 //! The old Oracle's tool names (`oracle_query`, `oracle_about`, `oracle_thread`, `oracle_board`,
 //! `oracle_state`, `room_say`) are served here as aliases, so a client whose prompts and habits
-//! were formed on that server keeps working the day the URL points here (Blaze, 2026-09-28: "the
+//! were formed on that server keeps working the day the URL points here (the owner, 2026-09-28: "the
 //! cutover should work with existing agents using old oracle").
 
 use anyhow::{anyhow, bail, Result};
@@ -18,6 +19,7 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 
 pub mod state;
+pub mod wake;
 
 pub const PROTOCOL: &str = "2025-06-18";
 pub const MEMORY_KINDS: [&str; 4] = ["decision", "lesson", "preference", "commitment"];
@@ -41,9 +43,20 @@ pub const SEAT_FIELDS: [&str; 6] = ["kind", "persona", "boot", "tools", "rooms",
 /// A room's map (docs/ROOM-MAP.md): what the room holds, its heads, what not to read. Kept across revisions like a continuation; longer than the others.
 pub const MAP_FIELD: &str = "map";
 const MAP_MAX: usize = 4000;
-/// A public room's State for a stranger, read first (docs/PUBLIC-STATE.md; Blaze, 31 Oct 2026): what the room is, the question,
+/// A public room's State for a stranger, read first (docs/PUBLIC-STATE.md; the owner, 31 Oct 2026): what the room is, the question,
 /// why it matters, what can happen, the latest, the plan and how to take part. Optional, kept across revisions like a seat's fields.
-pub const PUBLIC_FIELDS: [&str; 7] = ["about", "question", "why", "outcomes", "latest", "plan", "take_part"];
+/// `headline` and `answer` (22 Nov 2026, the public rooms page): the room's one line, and its answer as plain text; the page
+/// parses the answer's labelled lines (the web client src/lib/public-answer.ts), the server stores text and never parses it.
+pub const PUBLIC_FIELDS: [&str; 9] = ["about", "question", "why", "outcomes", "latest", "plan", "take_part", "headline", "answer"];
+/// The public fields with a limit of their own, in characters (not bytes). Every other field's limit is 1500 bytes.
+pub const PUBLIC_LIMITS: [(&str, usize); 2] = [("headline", 160), ("answer", 1500)];
+
+/// Why a value is too long for its public field (PUBLIC_LIMITS), in the words both the builder and the server refuse with.
+pub fn public_field_too_long(field: &str, value: &str) -> Option<String> {
+    let (_, max) = PUBLIC_LIMITS.iter().find(|(k, _)| *k == field)?;
+    let n = value.chars().count();
+    (n > *max).then(|| format!("{field}: at most {max} characters (this one has {n}); nothing was cut"))
+}
 /// The day (YYYY-MM-DD) `latest` last changed: stamped by the writer, never set by hand, so a stale LATEST can be flagged.
 pub const LATEST_AT: &str = "latest_at";
 pub const LATEST_STALE_DAYS: i64 = 7;
@@ -90,8 +103,11 @@ pub fn state_revision(
                 SEAT_FIELDS.join(" ")
             );
         }
+        if let Some(why) = public_field_too_long(k, v.trim()) {
+            bail!("{why}");
+        }
         let max = if k == MAP_FIELD { MAP_MAX } else { 1500 };
-        if v.len() > max {
+        if v.len() > max && !PUBLIC_LIMITS.iter().any(|(f, _)| *f == k) {
             bail!("{k}: at most {max} characters");
         }
         let v = v.trim();
@@ -215,7 +231,7 @@ pub trait Door {
         Ok((0, 0))
     }
     /// A room's resolved signed State (`room-context/1`: state, heads, fields), or Null where a door
-    /// cannot resolve one. A seat's own room is its bootstrap (Blaze, 2026-09-28): the brief reads it first.
+    /// cannot resolve one. A seat's own room is its bootstrap (the owner, 2026-09-28): the brief reads it first.
     fn state(&self, _room: &str) -> Result<Value> {
         Ok(Value::Null)
     }
@@ -260,8 +276,10 @@ pub fn tools(legacy: bool) -> Value {
                     "older": {"type": "boolean", "description": "also list the open asks from before the inbox began (8 Oct 2026 08:00 UTC); they are counted either way"},
                     "mine": {"type": "boolean", "description": "only items addressed to me"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "at most this many rows in each list (the asks open, acked, stuck and older, and what is addressed to me), default 20; budget says what was cut and how to get it"}}), &[], false),
-        tool("oracle_delta", "What changed for me since my last RESUME (or since an OBS id, a time or a span like 6h): the rooms I follow (new, addressed to me, State moved), the asks that involve me (opened, answered, closed), Blaze's words, the machine. One dated page; read it on waking.",
+        tool("oracle_delta", "What changed for me since my last RESUME (or since an OBS id, a time or a span like 6h): the rooms I follow (new, addressed to me, State moved), the asks that involve me (opened, answered, closed), the owner's words, the machine. One dated page; read it on waking.",
              json!({"since": s("an OBS id or code, a time like 2026-10-31T08:00 (UTC), or a span like 6h or 2d; default: my last RESUME")}), &[], true),
+        tool("oracle_rooms", "The rooms I may read now, each with its visibility and whether I may write there. Use it before reading a room you may not see: a room that is not listed is one you cannot read, and the server names no other room. Read-only; no input.",
+             json!({}), &[], true),
         tool("oracle_read", "A room's recent messages, newest last, in full.",
              json!({"room": s("room name, without #"), "limit": lim(100),
                     "tag": s("only messages carrying this tag"), "starts": s("only messages whose text starts with this"),
@@ -284,37 +302,49 @@ pub fn tools(legacy: bool) -> Value {
                     "intent": s("result | question | decision | …"),
                     "closes": {"type": "array", "items": {"type": "string"}, "maxItems": 20, "description": "ids (OBS-…) this message answers or resolves: each leaves the room's open list; use it only when the matter is settled"},
                     "by": s("when the ask is due, its expiry: 90m, 2h, 3d, or 2026-10-01T15:30 (UTC)"),
-                    "options": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 6, "description": "with ask decide: 2 to 6 choices, each up to 80 characters, your recommendation first; signed in cargo as options"},
+                    "options": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 12, "description": "with ask decide, or ask act to the owner (he clicks, never types): 2 to 6 choices (2 to 12 with multi on a decide), each up to 80 characters; signed in cargo as options. An act to the owner with no options must carry cargo {\"text_reason\": \"<why it needs words>\"}"},
+                    "multi": {"type": "boolean", "description": "with ask decide: tick boxes, the reader ticks any number of the options and sends once; give ticks (the boxes you would tick) and why instead of recommend"},
+                    "ticks": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 12}, "description": "with multi (required, may be empty): the options you would tick, numbered from 1"},
+                    "picks": s("with reply to a tick-box decide: the options you tick, numbers joined by commas (1,3), or none"),
                     "recommend": {"type": "integer", "minimum": 1, "maximum": 6, "description": "with ask decide (required): the option you would pick, numbered from 1 in options order; shown marked on the Bridge"},
                     "why": s("with ask decide (required): one plain sentence, at most 240 characters, on why you recommend that option"),
                     "choice": {"type": "integer", "minimum": 1, "maximum": 6, "description": "with reply: which option of the message you answer you pick (1-based)"},
                     "tags": {"type": "array", "items": {"type": "string"}},
                     "cargo": s("evidence or structured payload, kept whole (JSON text); an ask:decide carries its options here as {\"options\": [...]}"),
                     "op_id": s("a write happens once per op_id: you may choose it (8-64 of A-Za-z0-9_-), reuse the same one to retry a write whose outcome was unknown (it is then never applied twice), and an op_id already used for a different write is refused")}), &["room", "text"], false),
-        tool("oracle_mark", "Mark the exact words of an Oracle observation as a Brain-cases mark held for Blaze's approval (docs/CORTEX.md, Marks on Oracle observations): one label from the fourteen tests, why it is novel, and at least one lineage link (kind:target, found with oracle_recall). Written to #brain; never personal history, tool picks or one-session logistics.",
+        tool("oracle_mark", "Mark the exact words of an Oracle observation as a Brain-cases mark held for the owner's approval (docs/CORTEX.md, Marks on Oracle observations): one label from the fourteen tests, why it is novel, and at least one lineage link (kind:target, found with oracle_recall). Written to #brain; never personal history, tool picks or one-session logistics.",
              json!({"observation": s("the OBS-… id whose words are marked"), "quote": s("the exact words, as they stand in the observation"),
                     "nth": {"type": "integer", "minimum": 1, "description": "which occurrence of the quote, when it appears more than once (default 1)"},
-                    "labels": {"type": "array", "items": {"type": "string", "enum": marks::LABELS}, "description": "one or more of the fourteen tests"},
+                    "labels": {"type": "array", "items": {"type": "string", "enum": &marks::LABELS[..marks::PUBLIC_LABELS]}, "description": "one or more of the fourteen tests"},
                     "intents": {"type": "array", "items": {"type": "string"}, "description": "why it was said (Compete, Learn, Build…)"},
                     "note": s("why it is novel and what it became; the perspective then"),
                     "links": {"type": "array", "items": {"type": "string"}, "description": "lineage, kind:target: about:OBS-…, refines:m1830, generates:OBS-…, answers:<nid>; at least one"},
                     "op_id": s("a write happens once per op_id")}),
              &["observation", "quote", "labels", "links"], false),
-        tool("oracle_verdict", "Blaze's answer on a mark or node: approve (it enters the Cortex), reject, or note (with text). Signed by the seat that calls it; the fold records who signed and who it names.",
+        tool("oracle_verdict", "The owner's answer on a mark or node: approve (it enters the Cortex), reject, or note (with text). Signed by the seat that calls it; the fold records who signed and who it names.",
              json!({"target": s("the mark's OBS-… id or a node id"), "verdict": {"type": "string", "enum": marks::VERDICTS}, "text": s("the note, or why"),
                     "op_id": s("a write happens once per op_id")}),
              &["target", "verdict"], false),
         tool("oracle_remember", "Record durable knowledge. Not for status lines or dashboards.",
              json!({"text": s("the knowledge, self-contained"), "kind": {"type": "string", "enum": MEMORY_KINDS},
-                    "room": s("default: memory"), "valid_until": s("until when it holds: a date (through its end), a date and time, or unix ms; after it, recall ranks it as a replaced fact"), "op_id": s("a write happens once per op_id: you may choose it (8-64 of A-Za-z0-9_-), reuse the same one to retry a write whose outcome was unknown (it is then never applied twice), and an op_id already used for a different write is refused")}), &["text", "kind"], false),
-        tool("oracle_task", "Write a state head for work I own. open and running need next (a date), or the head rots. blocked needs needs, blocks, check and a next within 3 days: a blocker is re-checked, never left to sit.",
+                    "room": s("default: memory"), "valid_until": s("until when it holds: a date (through its end), a date and time, or unix ms; after it, recall ranks it as a replaced fact"),
+                    "supersedes": {"type": "array", "items": {"type": "string"}, "description": "the memory notes this one replaces (OBS-… ids or codes): to edit a note, write the new one with the old one here; the old one stays in the ledger and recall ranks it below this one"},
+                    "evidence": {"type": "array", "items": {"type": "string"}, "description": "the records this note is known from (OBS-… ids or codes), each kept as evidence:<id>"},
+                    "op_id": s("a write happens once per op_id: you may choose it (8-64 of A-Za-z0-9_-), reuse the same one to retry a write whose outcome was unknown (it is then never applied twice), and an op_id already used for a different write is refused")}), &["text", "kind"], false),
+        tool("oracle_task", "Native work: set native=true with goal; updates require the current head receipt. One working and at most five active native tasks per seat. done needs evidence, failed/dropped/stuck need reason. Handoffs stay pending until the recipient accepts. Legacy heads and plans remain compatible.",
              json!({"owner": s("with no subject: whose heads to list, a handle or * (was oracle_tasks)"), "exp": {"type": "boolean", "description": "with no subject: the experiment registry, newest first (was oracle_experiments)"}, "track": s("with exp: e.g. qsb, fhe, oracle-memory"), "stage": s("with exp: e.g. proposed, running, measured, killed"), "q": s("with exp: words that must all appear"), "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "with no subject: at most this many heads, newest-touched first (default 50; budget says what was cut); with exp: rows"},
-                    "offset": {"type": "integer", "minimum": 0, "description": "with no subject: skip this many heads, the next page (budget.more names it)"}, "subject": s("stable id of the work"), "state": {"type": "string", "enum": ["noted", "open", "running", "blocked", "done"]},
+                    "offset": {"type": "integer", "minimum": 0, "description": "with no subject: skip this many heads, the next page (budget.more names it)"}, "subject": s("stable id of the work"), "state": {"type": "string", "enum": ["noted", "open", "running", "blocked", "done", "working", "stuck", "failed", "dropped", "handed"]},
+                    "native": {"type":"boolean", "description":"use task/1 lifecycle; required for new native tasks and every native revision"},
+                    "goal": s("native: durable goal recovered after compaction"), "head": s("native update: current OBS receipt from oracle_task/ oracle_get; omit only on create"),
+                    "reason": s("native failed/dropped/stuck/reopen/decline: why"), "evidence": {"type":"array","items":{"type":"string"},"description":"native done: evidence references; presence is required, truth still needs verification"},
+                    "handoff_to": s("native handed: recipient seat; owner stays unchanged until accepted"),
+                    "handoff_response": {"type":"string","enum":["accept","decline"]},
+                    "reopen": {"type":"boolean","description":"native ended task: explicitly reopen with a reason"},
                     "data": {"description": "machine state carried with the head, as `ox task --data`: a JSON object (or its text). For a plan (subject plan.<room>.<name>) it is the whole plan/1 page; it is checked, the head goes to the plan's room, and the state follows the steps (docs/PLANS.md)"},
                     "step": s("a plan only: move one step, e.g. S2=done; the rest of the newest page is kept (as `ox plan … --step`)"),
                     "note": s("one line a person reads"), "next": s("next-touch date, e.g. 2026-10-01"), "needs": {"type": "array", "items": {"type": "string"}, "description": "blocked only: who or what must act (a handle, a subject, an obs id)"}, "blocks": s("blocked only: the one step that cannot proceed; everything else continues"), "check": s("blocked only: how anyone can verify the blocker still holds"), "room": s("default: board"), "op_id": s("a write happens once per op_id: you may choose it (8-64 of A-Za-z0-9_-), reuse the same one to retry a write whose outcome was unknown (it is then never applied twice), and an op_id already used for a different write is refused")}),
              &[], false),
-        tool("oracle_room_state", "A room's signed State: purpose, goal, current, scope, constraints, questions, next, acceptance, continued_in, continued_from (a public room also about, question, why, outcomes, latest, plan, take_part: what a stranger reads first, docs/PUBLIC-STATE.md; latest_at is stamped when latest changes) (a seat's room also kind, boot, tools, rooms, rules). Without set it reads; with set it writes one revision that keeps every field not named. Pass head (from a read) to refuse the write if someone changed the State since. Pass adopts (a proposal id) to record that a decider accepted that proposal as this revision's authority: refused unless the server shows it settled as accepted by a decider of the room. Pass as_of (a seq) to read the State as it stood below that cursor (read only).",
+        tool("oracle_room_state", "A room's signed State: purpose, goal, current, scope, constraints, questions, next, acceptance, continued_in, continued_from (a public room also about, question, why, outcomes, latest, plan, take_part, headline (160 characters), answer (1500): what a stranger reads first, docs/PUBLIC-STATE.md; latest_at is stamped when latest changes) (a seat's room also kind, boot, tools, rooms, rules). Without set it reads; with set it writes one revision that keeps every field not named. Pass head (from a read) to refuse the write if someone changed the State since. Pass adopts (a proposal id) to record that a decider accepted that proposal as this revision's authority: refused unless the server shows it settled as accepted by a decider of the room. Pass as_of (a seq) to read the State as it stood below that cursor (read only).",
              json!({"map": {"type": "boolean", "description": "the room's map (docs/ROOM-MAP.md) instead of its State; with set, writes it (was oracle_room_map)"}, "room": s("room name, without #"),
                     "detail": {"type": "boolean", "description": "with a read: the door's whole answer (coverage, evidence, verification, cursors); by default only the State and what to do, and the whole answer whenever something is wrong"},
                     "fields": s("with a read: only these State fields, comma separated (e.g. current,next); room, heads and revisions come too; a name that is not a State field is named in unknown_fields"),
@@ -335,11 +365,11 @@ pub fn tools(legacy: bool) -> Value {
                     "set": {"type": "array", "items": {"type": "string"}, "description": "key=value, one per change, at least one"},
                     "why": s("what decided it, in one line (the annotation's face)"), "confidence": {"type": "number", "minimum": 0, "maximum": 1},
                     "op_id": s("a write happens once per op_id: you may choose it (8-64 of A-Za-z0-9_-) and reuse it to retry")}), &["room", "id", "set", "why"], false),
-        tool("oracle_cortex", "The widened cortex (docs/CORTEX.md): nodes (question, entity, concept) with their marks counted (op nodes), one node's page with its marks and their source spans (op node), the marks on one source message (op marks). Brain cases (docs/BRAIN-CASES.md, for allowed seats): the chats (op cases), one chat whole with every prompt, reply and mark, drafts included (op case), and a draft mark written as you (op draft: exact quote, labels, the five fields intent, frame, state, method, lineage, typed links; supersedes replaces an unreviewed draft). Approval is Blaze's alone, in his page.",
-             json!({"status": s("with list: open, verified, refuted"), "cid": s("with list, status or source: a claim id"), "statement": s("with mint"), "type": s("with mint"), "sources": {"type": "array", "items": {"type": "string"}}, "remove": {"type": "array", "items": {"type": "string"}, "description": "with source: sources to take off the claim, matched exactly (a wrong DOI); the claim keeps the removal with why"}, "row": s("with mint"), "from": s("with edge"), "to": s("with edge"), "view": s("with graph: core, cortex or seo"), "min": lim(1_000_000), "top": {"type": "integer", "minimum": 1, "maximum": 500, "description": "with nodes: at most this many nodes, in the list's order (strongest first for a kind), the rest counted; with graph: the most connected"}, "why": s("with status, or with source when removing"), "op_id": s("a write happens once per op_id"), "op": {"type": "string", "enum": ["nodes", "node", "entity", "marks", "list", "graph", "mint", "edge", "status", "source", "cases", "case", "draft"], "description": "entity (q=name): a sourced, keyless entity primer; nodes, node (nid), marks; list the claims (was oracle_claims); graph the graph of Oracle (was oracle_graph); mint, edge, status write a claim, source adds sources to a minted claim (cid, sources) (were oracle_claim); cases, case (n), draft: Brain cases"}, "n": s("with case: the chat number (146) or its conversation id"), "which": s("with cases: To do, drafted, reviewed, undrafted ... (the page's filters)"), "offset": lim(10_000), "case": s("with draft: the prompt's uuid (case=… in op case)"), "msg": s("with draft: a reply's uuid when the words are Claude's (msg=… in op case)"), "quote": s("with draft: the exact words"), "nth": lim(50), "labels": {"type": "array", "items": {"type": "string", "enum": &marks::LABELS[..16]}}, "intent": s("with draft: what he wanted, in his words"), "frame": s("with draft: the perspective then"), "state": s("with draft: what was true, decided or built then, and how it stands now"), "method": s("with draft: how he works here, or none"), "lineage": s("with draft: the dated records and marks it continues and what it generated"), "links": {"type": "array", "items": {"type": "string"}, "description": "with draft: kind:target, at least one (part-of:m1875, about:OBS-…, generates:OBS-…)"}, "supersedes": s("with draft: an unreviewed draft's id (m1910) this replaces"), "intents": {"type": "array", "items": {"type": "string"}}, "project": s("with draft"), "about": {"type": "array", "items": {"type": "string"}, "description": "with draft: hub concepts"}, "entities": {"type": "array", "items": {"type": "string"}}, "room": s("only this room"), "all": {"type": "boolean", "description": "with nodes: every node, drafts included, each with its approval class (default: the Cortex, what Blaze approved)"}, "kind": {"type": "string", "enum": ["question", "entity", "concept"]},
+        tool("oracle_cortex", "The widened cortex (docs/CORTEX.md): nodes (question, entity, concept) with their marks counted (op nodes), one node's page with its marks and their source spans (op node), the marks on one source message (op marks). Brain cases (docs/BRAIN-CASES.md, for allowed seats): the chats (op cases), one chat whole with every prompt, reply and mark, drafts included (op case), and a draft mark written as you (op draft: exact quote, labels, the five fields intent, frame, state, method, lineage, typed links; supersedes replaces an unreviewed draft). Approval is the owner's alone.",
+             json!({"status": s("with list: open, verified, refuted"), "cid": s("with list, status or source: a claim id"), "statement": s("with mint"), "type": s("with mint"), "sources": {"type": "array", "items": {"type": "string"}}, "remove": {"type": "array", "items": {"type": "string"}, "description": "with source: sources to take off the claim, matched exactly (a wrong DOI); the claim keeps the removal with why"}, "row": s("with mint"), "from": s("with edge"), "to": s("with edge"), "view": s("with graph: core, cortex or seo"), "min": lim(1_000_000), "top": {"type": "integer", "minimum": 1, "maximum": 500, "description": "with nodes: at most this many nodes, in the list's order (strongest first for a kind), the rest counted; with graph: the most connected"}, "why": s("with status, or with source when removing"), "op_id": s("a write happens once per op_id"), "op": {"type": "string", "enum": ["nodes", "node", "entity", "marks", "list", "graph", "mint", "edge", "status", "source", "cases", "case", "draft"], "description": "entity (q=name): a sourced, keyless entity primer; nodes, node (nid), marks; list the claims (was oracle_claims); graph the graph of Oracle (was oracle_graph); mint, edge, status write a claim, source adds sources to a minted claim (cid, sources) (were oracle_claim); cases, case (n), draft: Brain cases"}, "n": s("with case: the chat number (146) or its conversation id"), "blind": {"type": "boolean", "description": "with case: leave out every mark, verdict and drafter's note (to draft a reviewed chat unseen)"}, "which": s("with cases: To do, drafted, reviewed, undrafted ... (the page's filters)"), "offset": lim(10_000), "case": s("with draft: the prompt's uuid (case=… in op case)"), "msg": s("with draft: a reply's uuid when the words are Claude's (msg=… in op case)"), "quote": s("with draft: the exact words"), "nth": lim(50), "labels": {"type": "array", "items": {"type": "string", "enum": &marks::LABELS[..marks::PUBLIC_LABELS]}}, "intent": s("with draft: what he wanted, in his words"), "frame": s("with draft: the perspective then"), "state": s("with draft: what was true, decided or built then, and how it stands now"), "method": s("with draft: how he works here, or none"), "lineage": s("with draft: the dated records and marks it continues and what it generated"), "links": {"type": "array", "items": {"type": "string"}, "description": "with draft: kind:target, at least one (part-of:m1875, about:OBS-…, generates:OBS-…)"}, "supersedes": s("with draft: an unreviewed draft's id (m1910) this replaces"), "intents": {"type": "array", "items": {"type": "string"}}, "project": s("with draft"), "about": {"type": "array", "items": {"type": "string"}, "description": "with draft: hub concepts"}, "entities": {"type": "array", "items": {"type": "string"}}, "room": s("only this room"), "all": {"type": "boolean", "description": "with nodes: every node, drafts included, each with its approval class (default: the Cortex, what the owner approved)"}, "kind": {"type": "string", "enum": ["question", "entity", "concept"]},
                     "q": s("with entity: exact name or alias; with nodes: titles and aliases containing this"), "nid": s("a node id or a prefix of 8+"), "source": s("a source message id")}), &["op"], false),
         tool("oracle_digest", "Where a room stands, in a few hundred tokens: per floor how many threads are waiting, active, answered or quiet, and the few that need someone, oldest first. Read this instead of the room.",
-             json!({"full": {"type": "boolean", "description": "the room whole: its State, board, threads, last rounds and my open asks (was oracle_room_state_full)"}, "agent": {"type": "boolean", "description": "the arriving-seat digest in under 500 tokens (was oracle_room_digest_agent)"}, "all": {"type": "boolean", "description": "no room: every active room's current and next and its oldest open ask (was oracle_hallway)"}, "rounds": {"type": "integer", "description": "with full or agent: how many recent rounds, default 5"}, "days": lim(90), "room": s("the room"), "roots": s("whose messages start a thread, comma separated; default blaze,hustler")}), &[], true),
+             json!({"full": {"type": "boolean", "description": "the room whole: its State, board, threads, last rounds and my open asks (was oracle_room_state_full)"}, "agent": {"type": "boolean", "description": "the arriving-seat digest in under 500 tokens (was oracle_room_digest_agent)"}, "all": {"type": "boolean", "description": "no room: every active room's current and next and its oldest open ask (was oracle_hallway)"}, "rounds": {"type": "integer", "description": "with full or agent: how many recent rounds, default 5"}, "days": lim(90), "room": s("the room"), "roots": s("whose messages start a thread, comma separated; default the server's (its site thread_roots, else the owner)")}), &[], true),
         tool("oracle_flush", "Deliver writes that were queued while the Oracle was unreachable.", json!({}), &[], false),
     ];
     list.extend(verb_tools(&list));
@@ -351,9 +381,9 @@ pub fn tools(legacy: bool) -> Value {
              json!({"query": s("the words; all must appear"), "any": {"type": "boolean", "description": "match any of the words instead of all"}}), &["query"], true),
         tool("oracle_terms", "The words that matter in the Oracle and the Time Machine, ranked by how often they are said times how rare they are (a word said in almost every message, like right or every, sinks); refreshed hourly. Use them to choose search words.",
              json!({"limit": lim(100)}), &[], true),
-        tool("oracle_room_state_full", "One call for a room (Noor, R104): its signed State, its board (every head: state, owner, next, note), where its threads stand (waiting, active, answered, quiet, and the ones that need someone), its last rounds (messages that start with ROUND) one line each, and my open asks there. Read-only.",
-             json!({"room": s("the room"), "rounds": json!({"type": "integer", "description": "how many recent rounds, default 5"}), "roots": s("whose messages start a thread, comma separated; default blaze,hustler")}), &["room"], true),
-        tool("oracle_room_digest_agent", "A room in under 500 tokens, for a seat arriving (Noor, R104): goal, current, next; the heads that are blocked or overdue; how many threads need someone and the oldest; the last rounds one line each. Read-only.",
+        tool("oracle_room_state_full", "One call for a room: its signed State, its board (every head: state, owner, next, note), where its threads stand (waiting, active, answered, quiet, and the ones that need someone), its last rounds (messages that start with ROUND) one line each, and my open asks there. Read-only.",
+             json!({"room": s("the room"), "rounds": json!({"type": "integer", "description": "how many recent rounds, default 5"}), "roots": s("whose messages start a thread, comma separated; default the server's (its site thread_roots, else the owner)")}), &["room"], true),
+        tool("oracle_room_digest_agent", "A room in under 500 tokens, for a seat arriving: goal, current, next; the heads that are blocked or overdue; how many threads need someone and the oldest; the last rounds one line each. Read-only.",
              json!({"room": s("the room"), "rounds": json!({"type": "integer", "description": "how many recent rounds, default 5"})}), &["room"], true),
         tool("oracle_room_map", "A room's map (docs/ROOM-MAP.md): the written map (the map field of its signed State: what the room holds, its heads, what not to read) beside what the index computes (records, last, seats in 30 days, open threads, filled fields, the words it says most). Without set it reads; with set it writes the map as one State revision that keeps every other field. The brief prints MAPS for every room my State names.",
              json!({"room": s("the room"), "set": s("the map to write: a few lines, the first says the most; at most 4,000 characters"), "head": s("with set: the State head you read, to refuse the write if it moved"),
@@ -375,8 +405,8 @@ pub fn tools(legacy: bool) -> Value {
                     "op_id": s("a write happens once per op_id")}), &["room", "op"], false),
         tool("oracle_claims", "Read the cortex: claims with type, status, sources, history and typed edges both ways; a superseded claim names its successor. Filter by room, status or cid prefix.",
              json!({"room": s("only this room's claims"), "status": {"type": "string", "enum": ["verified", "refuted", "open"]}, "cid": s("a cid or prefix")}), &[], true),
-        tool("oracle_graph", "The graph of Oracle (docs/GRAPH.md): view core = rooms and seats joined by who writes where; view cortex = the cortex nodes and claims joined by the marks that link them. Read as counts and the most connected; the AXXIS Search tab draws it.",
-             json!({"view": {"type": "string", "enum": ["core", "cortex", "seo"]}, "min": lim(1_000_000), "top": lim(500), "marks": {"type": "string", "enum": ["approved", "all"], "description": "cortex: approved (Blaze's verdict, the default) or all (drafts too)"}}), &[], true),
+        tool("oracle_graph", "The graph of Oracle (docs/GRAPH.md): view core = rooms and seats joined by who writes where; view cortex = the cortex nodes and claims joined by the marks that link them. Read as counts and the most connected; a client can draw it.",
+             json!({"view": {"type": "string", "enum": ["core", "cortex", "seo"]}, "min": lim(1_000_000), "top": lim(500), "marks": {"type": "string", "enum": ["approved", "all"], "description": "cortex: approved (the owner's verdict, the default) or all (drafts too)"}}), &[], true),
         tool("oracle_archive", "Take a message out of the view (an archive, signed; a seat uses it to withdraw its own mistaken mark or message). There is no undo verb: archiving is itself a message in the room.",
              json!({"room": s("the room of the message"), "id": s("the message (OBS-…)"), "note": s("optional, one line"),
                     "op_id": s("a write happens once per op_id: you may choose it (8-64 of A-Za-z0-9_-) and reuse it to retry")}), &["room", "id"], false),
@@ -397,7 +427,7 @@ pub fn tools(legacy: bool) -> Value {
     Value::Array(list)
 }
 
-/// The five verbs over one address space (Blaze's decision, 1 Nov 2026, option 1: "Five
+/// The five verbs over one address space (the owner's decision, 1 Nov 2026, option 1: "Five
 /// verbs over one address space; the 18 names kept as aliases"): brief, read, find, write, settle. Each is a route onto the
 /// tools above, through one dispatch function ([`verb_route`]); every existing name stays listed and answers as before.
 /// `where` is the address: `me`, a room, or a record (an OBS id or its code).
@@ -407,9 +437,9 @@ pub const VERBS: [&str; 5] = ["brief", "read", "find", "write", "settle"];
 const VERB_ARGS: [(&str, &[&str]); 5] = [
     ("brief", &["where", "full", "hello"]),
     ("read", &["where", "limit", "since", "thread", "tag", "starts", "before", "scaffold"]),
-    ("find", &["q", "where", "kind", "limit", "gist", "include_archived", "all"]),
+    ("find", &["q", "where", "kind", "limit", "gist", "include_archived", "as_of", "all"]),
     ("write", &["where", "text", "kind", "remember_kind", "to", "reply", "intent", "tags", "cargo", "closes", "ask", "by", "options", "recommend",
-        "why", "choice", "expires", "op_id", "subject", "state", "next", "needs", "blocks", "check", "set", "head", "adopts", "observation", "quote",
+        "why", "choice", "multi", "ticks", "picks", "expires", "op_id", "subject", "state", "next", "needs", "blocks", "check", "set", "head", "adopts", "observation", "quote",
         "nth", "labels", "intents", "links"]),
     ("settle", &["id", "as", "why", "room", "until", "note", "op_id"]),
 ];
@@ -510,7 +540,7 @@ fn verb_route_in(door: &dyn Door, name: &str, a: &Value, allowed: &[&str]) -> Re
             let q = get("q").ok_or_else(|| anyhow!("find takes q: what you need"))?;
             match get("kind").and_then(|k| k.as_str().map(str::to_owned)).as_deref() {
                 None => {
-                    let mut v = pick(&[("limit", "limit"), ("gist", "gist"), ("include_archived", "include_archived")]);
+                    let mut v = pick(&[("limit", "limit"), ("gist", "gist"), ("include_archived", "include_archived"), ("as_of", "as_of")]);
                     v["query"] = q;
                     if let Some(room) = &place {
                         v["room"] = json!(room);
@@ -535,7 +565,7 @@ fn verb_route_in(door: &dyn Door, name: &str, a: &Value, allowed: &[&str]) -> Re
             match kind.as_str() {
                 "say" => {
                     let mut v = pick(&[("text", "text"), ("to", "to"), ("reply", "reply"), ("intent", "intent"), ("tags", "tags"), ("cargo", "cargo"), ("closes", "closes"),
-                        ("ask", "ask"), ("by", "by"), ("options", "options"), ("recommend", "recommend"), ("why", "why"), ("choice", "choice"), ("expires", "expires"), ("op_id", "op_id")]);
+                        ("ask", "ask"), ("by", "by"), ("options", "options"), ("recommend", "recommend"), ("why", "why"), ("choice", "choice"), ("multi", "multi"), ("ticks", "ticks"), ("picks", "picks"), ("expires", "expires"), ("op_id", "op_id")]);
                     v["room"] = json!(room()?);
                     ("oracle_say", v)
                 }
@@ -632,7 +662,7 @@ pub fn fold_tool(name: &str, a: &Value) -> Option<(String, Value, String)> {
 }
 
 /// A write's caller-chosen operation id: the same value on a retry makes it the same write (one event).
-/// `data` as `ox task --data` takes it: a JSON object, or its text (Emmy, 5 Nov 2026: oracle_task dropped it, so an MCP
+/// `data` as `ox task --data` takes it: a JSON object, or its text (a seat, 5 Nov 2026: oracle_task dropped it, so an MCP
 /// seat could not carry a head's machine state or write a plan).
 fn data_of(a: &Value) -> Result<Option<Value>> {
     match &a["data"] {
@@ -720,6 +750,29 @@ fn file_id(s: &str) -> String {
     format!("sha256:{hex}")
 }
 
+/// The tags that tie a memory note to the notes it replaces and the records it is known from (editable memory, member-mind's
+/// gap G2): `supersedes:<id>` for each note it replaces, which must be a memory note (tagged `memory:<kind>`), and
+/// `evidence:<id>` for each record it cites, which must exist. A code is resolved to its full id; a repeat is written once.
+/// Whose note may be replaced is the server's to judge (crate oracle-server, withdraw.rs), not this door's.
+pub fn memory_links(door: &dyn Door, supersedes: &[String], evidence: &[String]) -> Result<Vec<String>> {
+    let mut tags: Vec<String> = vec![];
+    for (link, ids) in [("supersedes", supersedes), ("evidence", evidence)] {
+        for id in ids.iter().map(|i| i.trim()).filter(|i| !i.is_empty()) {
+            let v = door.get(&format!("/search?id={}", enc(id))).map_err(|e| anyhow::anyhow!("{link} {id}: no such record ({e})"))?;
+            let full = v["id"].as_str().filter(|f| !f.is_empty()).ok_or_else(|| anyhow::anyhow!("{link} {id}: no such record"))?;
+            let is_note = v["tags"].as_array().is_some_and(|t| t.iter().filter_map(Value::as_str).any(|t| t.strip_prefix("memory:").is_some_and(|k| MEMORY_KINDS.contains(&k))));
+            if link == "supersedes" && !is_note {
+                anyhow::bail!("supersedes {full}: not a memory note (memory:<kind>); a note replaces a note");
+            }
+            let tag = format!("{link}:{full}");
+            if !tags.contains(&tag) {
+                tags.push(tag);
+            }
+        }
+    }
+    Ok(tags)
+}
+
 pub fn enc(s: &str) -> String {
     s.bytes()
         .map(|b| {
@@ -734,7 +787,7 @@ pub fn enc(s: &str) -> String {
 
 fn receipt(w: Written, what: &str) -> String {
     match w {
-        // A retry the store recognised (same client_op) says so: the caller sees it was not stored twice (Grok's probe, 17 Oct).
+        // A retry the store recognised (same client_op) says so: the caller sees it was not stored twice (a seat's probe, 17 Oct).
         Written::Stored(v) if v["duplicate"] == json!(true) => format!("signed:ok  {}  ({what}; duplicate: the same write, stored once)", v["id"].as_str().unwrap_or("?")),
         Written::Stored(v) => format!("signed:ok  {}  ({what})", v["id"].as_str().unwrap_or("?")),
         Written::Queued { file, reason } => format!("QUEUED, NOT SENT — Oracle unreachable ({reason}). On disk: {}. Call oracle_flush when it is back.", file.display()),
@@ -858,7 +911,7 @@ pub fn one_line(s: &str, width: usize) -> String {
 }
 
 /// Fold items as lines: who, where, what, and what became of an ask.
-/// The inbox began here (Blaze, 2026-10-10: "for now a 48 hour cutoff, but then it should not be a cutoff"): open asks
+/// The inbox began here (the owner, 2026-10-10: "for now a 48 hour cutoff, but then it should not be a cutoff"): open asks
 /// made before it are counted, not listed, so a first pull is not every old ask; from here on nothing ages out.
 pub const INBOX_SINCE_MS: i64 = 1_791_446_400_000; // 2026-10-08T08:00:00Z
 
@@ -871,11 +924,11 @@ pub fn asks_value(asks: &Value, older: bool) -> Value {
            "stuck": rows("stuck"), "acked": rows("acked"), "capped": asks["capped"] == true})
 }
 
-/// How many asks a wake lists before it counts the rest by room (Blaze, 25 Oct: token efficiency). Measured that day:
+/// How many asks a wake lists before it counts the rest by room (the owner, 25 Oct: token efficiency). Measured that day:
 /// 190 open asks made `ox brief` ~16k tokens and `ox inbox --mine` ~14k on every wake; the newest few carry the work.
 pub const ASKS_SHOWN: usize = 12;
 
-/// The rest of a list, counted by room: "+ 40 more: #astra 22 · #hustler 12 · #axxis 6 — ox asks --mine lists every one".
+/// The rest of a list, counted by room: "+ 40 more: #support 22 · #trading 12 · #web 6 — ox asks --mine lists every one".
 fn rest_by_room(rest: &[Value], room_key: &str) -> String {
     if rest.is_empty() {
         return String::new();
@@ -962,7 +1015,7 @@ fn asks_render(a: &Value, now: i64) -> String {
     out
 }
 
-/// How this place works, said once to a seat that arrives (Grok's onboarding: "after
+/// How this place works, said once to a seat that arrives (a seat's onboarding: "after
 /// sign-in there's no first-run: my State was empty and I had to discover rooms, norms and tools myself").
 pub const NORMS: &[&str] = &[
     "Start every session with oracle_brief; before you stop, write what you did and what is next in your own room (oracle_say, tag resume).",
@@ -1037,7 +1090,7 @@ pub fn hallway_text(v: &Value, now: i64) -> String {
 /// The claims read as text: one block per claim, its edges by short cid, the rejected writes said.
 /// The cortex reads as text (`oracle_cortex`, `ox cortex nodes|node|marks`): one line per node or mark, ids in full.
 /// The first `n` nodes of a `/cortex` answer, in its own order (ranked by approved readings for a kind, newest first
-/// otherwise), saying what was cut (Rocky's live pass, 1 Nov 2026: `oracle_cortex op=nodes q=oracle top=5` answered 11
+/// otherwise), saying what was cut (a seat's live pass, 1 Nov 2026: `oracle_cortex op=nodes q=oracle top=5` answered 11
 /// nodes; top bounded only the graph). `count` stays what matched, `shown` and `cut` say what this answer holds. The same
 /// cut on the server and in the MCP, so the MCP bounds an answer from a server that does not know `top`; cutting twice
 /// changes nothing.
@@ -1084,7 +1137,7 @@ pub fn cortex_text(op: &str, v: &Value) -> String {
                 out.push_str(&format!("  rejected · {} · {}: {}{}\n", ids.len(), w, ids.iter().take(3).cloned().collect::<Vec<_>>().join(", "), if ids.len() > 3 { ", …" } else { "" }));
             }
             for n in v["nodes"].as_array().into_iter().flatten() {
-                // What it holds first: Blaze's approved readings linked to it; the old claim marks only where there are any.
+                // What it holds first: the owner's approved readings linked to it; the old claim marks only where there are any.
                 let readings = n["readings"].as_u64().map(|r| format!(" · {r} approved reading{}", if r == 1 { "" } else { "s" })).unwrap_or_default();
                 let claims = n["marks"].as_u64().filter(|m| *m > 0).map(|m| format!(" · {m} claim marks ({} approved, {} rejected)", n["approved"], n["rejected"])).unwrap_or_default();
                 let status = n["status"].as_str().map(|s| format!(" · {s}")).unwrap_or_default();
@@ -1226,8 +1279,12 @@ pub fn items_text(items: &[Value], width: usize) -> String {
                 st["owner"].as_str().unwrap_or("")
             );
         }
+        // The standing glyph (docs/ROOM-INDEX.md "Standing"): ✓ verified · ≈ synthesis · ? guess · ⊘ superseded · ✕ withdrawn · space for a record.
+        let st = match it["standing"]["class"].as_str() {
+            Some("verified") => "✓", Some("synthesis") => "≈", Some("guess") => "?", Some("superseded") => "⊘", Some("withdrawn") => "✕", _ => " ",
+        };
         out += &format!(
-            "{me} {}  #{:<12} {:<12} {}{tail}\n",
+            "{me}{st}{}  #{:<12} {:<12} {}{tail}\n",
             clock(it["created_ms"].as_i64().unwrap_or(0)),
             it["channel"].as_str().unwrap_or(""),
             it["author"].as_str().unwrap_or(""),
@@ -1256,6 +1313,9 @@ pub fn full(o: &Value) -> String {
     }
     if let Some(c) = o["cargo"].as_str() {
         out += &format!("cargo: {c}\n");
+    }
+    if let (Some(class), Some(why)) = (o["standing"]["class"].as_str(), o["standing"]["why"].as_str()) {
+        out += &format!("standing: {class} · {why}\n");
     }
     out
 }
@@ -1314,7 +1374,7 @@ pub fn experiments_text(v: &Value) -> String {
     out
 }
 
-/// The word ranking (head `search.terms`, written hourly by `oracle terms`, docs/TERMS.md; Blaze 2026-10-08: "make it
+/// The word ranking (head `search.terms`, written hourly by `oracle terms`, docs/TERMS.md; the owner 2026-10-08: "make it
 /// available to the room whenever they search Oracle"): one line per word, best first.
 pub fn terms_text(head: &Value, limit: i64) -> String {
     // Either GET /terms ({top, documents, generated_at}) or the head search.terms (the same in its cargo's data).
@@ -1361,11 +1421,11 @@ fn head_overdue(h: &Value, today: &str) -> bool {
 fn room_state_full(door: &dyn Door, a: &Value) -> Result<String> {
     let room = text_of(a, "room")?;
     let n = a["rounds"].as_i64().unwrap_or(5);
-    let roots = a["roots"].as_str().unwrap_or("blaze,hustler");
+    let roots = roots_param(a["roots"].as_str());
     let section = |title: &str, body: Result<String>| format!("== {title} ==\n{}\n", body.unwrap_or_else(|e| format!("(unavailable: {e})")));
     let state = room_state_typed(door, &json!({"room": room})).map(|t| t.text);
     let board = tasks(door, None, Some(&room), &json!({}));
-    let digest = door.get(&format!("/threads?view=digest&channel={}&roots={}", enc(&room), enc(roots))).map(|d| digest_text(&d));
+    let digest = door.get(&format!("/threads?view=digest&channel={}{roots}", enc(&room))).map(|d| digest_text(&d));
     let rounds = rounds_of(door, &room, n).map(|r| if r.is_empty() { "no rounds".into() } else { r.iter().map(|m| round_line(m, 160)).collect::<Vec<_>>().join("\n") });
     let asks = door.get(&format!("/asks?state=open&room={}", enc(&room))).map(|v| {
         let items: Vec<String> = ["waiting_on_me", "i_wait_on", "items", "asks"].iter()
@@ -1413,7 +1473,7 @@ fn room_digest_agent(door: &dyn Door, a: &Value) -> Result<String> {
         }
         Err(e) => out += &format!("board: unavailable ({e})\n"),
     }
-    match door.get(&format!("/threads?view=digest&channel={}&roots={}", enc(&room), enc("blaze,hustler"))) {
+    match door.get(&format!("/threads?view=digest&channel={}{}", enc(&room), roots_param(a["roots"].as_str()))) {
         Ok(d) => {
             let needs = d["needs"].as_array().cloned().unwrap_or_default();
             out += &format!("needs someone: {} of {}\n", needs.len(), d["needs_of"]);
@@ -1523,7 +1583,7 @@ pub fn touch_ms(s: &str) -> Option<i64> {
     Some((days * 86_400 + secs) * 1000)
 }
 
-/// How long a blocked head may sit before it must be re-checked (Blaze, 30 Oct 2026: "there is no signing issue now in dot
+/// How long a blocked head may sit before it must be re-checked (the owner, 30 Oct 2026: "there is no signing issue now in dot
 /// terminal in browser, why is that a blocker on building anything, our system for this is broken, we need to build proper
 /// processes"): dot-vault-credentials sat blocked from 22 to 30 Oct on a reason that had stopped being true, with no date,
 /// no test and the whole lane frozen behind one detail.
@@ -1593,7 +1653,7 @@ pub fn seat_text(handle: &str, state: &Value) -> String {
     let head = state["heads"].as_array().and_then(|h| h.first()).and_then(|h| h.as_str()).unwrap_or("?");
     let mut out = format!("ME         #{handle} · {kind} · State {head}\n");
     for (label, key) in [
-        ("PERSONA", "persona"),   // who the mind is and how it speaks, before anything it must do (Blaze, 18 Oct 2026: "you have no character")
+        ("PERSONA", "persona"),   // who the mind is and how it speaks, before anything it must do (the owner, 18 Oct 2026: "you have no character")
         ("BOOT", "boot"),
         ("TOOLS", "tools"),
         ("ROOMS", "rooms"),
@@ -1683,7 +1743,7 @@ pub fn my_asks_nudge(m: &Value) -> Option<String> {
 }
 
 /// The same line from the count answer (`GET /asks?state=open&count=1`, schema asks-count/1), which carries the numbers
-/// and no rows (Rocky, 1 Nov 2026: the footer fetched every open ask whole to print this one line, and timed out).
+/// and no rows (a seat, 1 Nov 2026: the footer fetched every open ask whole to print this one line, and timed out).
 /// None for an answer that is not a count answer, so a caller can tell an older server from a seat with nothing open.
 pub fn my_asks_count_nudge(c: &Value) -> Option<Option<String>> {
     if c["schema"] != "asks-count/1" {
@@ -1695,14 +1755,14 @@ pub fn my_asks_count_nudge(c: &Value) -> Option<Option<String>> {
     Some((total > 0).then(|| format!("· mine: {open} open, {answered} answered, close them: ox asks --mine")))
 }
 
-/// How to tell the owner, printed under NOW on every wake (Blaze, 3 Nov 2026: "why do you have to look up the card
+/// How to tell the owner, printed under NOW on every wake (the owner, 3 Nov 2026: "why do you have to look up the card
 /// format every time ... that should be part of your core brief"). The same flags `tell_problems` checks; a decide is
 /// the only ask the Bridge turns into a card today (dotd reads waiting_on_me), so the check is that its card landed.
 const TELL_BLOCK: &str = "TELL       the owner reads the Bridge, never this terminal; a decide is the only ask that becomes a card\n  \
 decide   ox tell \"<head, at most 40 words>\" --ask decide --option \"<what happens>\" --option \"<what happens>\" --recommend <n> --why \"<one sentence>\" --by <date> --affects \"<who>: <how>\" --absent \"<who>: <why>\" --owed \"<what it owes>\" --room <room>\n  \
 rules    2 to 6 options of at most 80 characters each, in the owner's words; --why at most 240; one question a message\n  \
 answer   the same, plus --reply <their OBS id> in its room; a new topic is top level in your own room\n  \
-check    signed:ok <id>, then the card <id>#ask is in the Bridge store (bridge/events.sqlite, event_id) within a minute\n";
+check    signed:ok <id>, then that the card <id>#ask reached the owner's Bridge (its own store of cards) within a minute\n";
 
 /// The brief a session starts with: who I am, my last RESUME note, what is addressed to me, what is new, and the work I own counted.
 pub fn brief_text(door: &dyn Door) -> Result<String> {
@@ -1836,7 +1896,7 @@ pub fn last_identity(door: &dyn Door, handle: &str) -> Option<Value> {
     if problems.is_empty() { None } else { Some(json!({"head": Value::Null, "problems": problems})) }
 }
 
-/// The fold pages (Blaze, 1 Nov 2026: "the brief prints the fold pages whole after the head,
+/// The fold pages (the owner, 1 Nov 2026: "the brief prints the fold pages whole after the head,
 /// no schema change"): a seat's server-verified doc/1 records in its own room tagged `identity:fold`, oldest batch first,
 /// printed whole after WHO I AM; at most FOLD_MAX_BYTES in all, the rest counted and named, never cut mid-page.
 pub const FOLD_MAX_BYTES: usize = 65_536;
@@ -1874,6 +1934,43 @@ pub fn fold_pages(door: &dyn Door, handle: &str) -> Value {
     json!({"pages": kept, "bytes": used, "cut": cut, "problems": problems})
 }
 
+/// What a seat has learned since its identity head was written (the owner, 6 Nov 2026: "why cant you fix this in your agent
+/// brief, the persona is still the old state one and its not improving and growing"): its own lessons, preferences,
+/// decisions and commitments in #memory newer than the head, newest first, read on every brief. The head is rewritten by
+/// hand now and then; this part grows the moment the seat learns.
+pub const GROWN_MAX: usize = 10;
+pub fn grown_since(door: &dyn Door, handle: &str, head_at: i64) -> Value {
+    let Ok(page) = door.get(&format!("/search?channel=memory&author={}&limit=80", enc(handle))) else {
+        return json!({"error": "#memory not read"});
+    };
+    let kind = |i: &Value| i["tags"].as_array().into_iter().flatten().filter_map(Value::as_str)
+        .find_map(|t| t.strip_prefix("memory:").filter(|k| matches!(*k, "lesson" | "preference" | "decision" | "commitment")).map(str::to_owned));
+    let mut items: Vec<Value> = page["items"].as_array().into_iter().flatten()
+        .filter(|i| i["author"].as_str() == Some(handle) && i["created_ms"].as_i64().unwrap_or(0) > head_at)
+        .filter_map(|i| kind(i).map(|k| json!({"id": i["id"], "kind": k, "at_ms": i["created_ms"], "text": i["content"].as_str().unwrap_or("")})))
+        .collect();
+    items.sort_by_key(|i| std::cmp::Reverse(i["at_ms"].as_i64().unwrap_or(0)));
+    let count = items.len();
+    items.truncate(GROWN_MAX);
+    json!({"count": count, "items": items})
+}
+
+/// The GROWN block: how many records the head has not folded yet, then the newest, first line of each with its id.
+pub fn grown_render(g: &Value, now_ms: i64) -> String {
+    if let Some(e) = g["error"].as_str() { return format!("GROWN      not read: {e}\n"); }
+    let n = g["count"].as_u64().unwrap_or(0);
+    if n == 0 { return String::new(); }
+    let mut out = format!("GROWN      {n} {} since my head, not folded in yet (newest first; ox get <id> for one; fold them: ox identity --write)\n",
+        if n == 1 { "record" } else { "records" });
+    for i in g["items"].as_array().into_iter().flatten() {
+        let line = i["text"].as_str().unwrap_or("").lines().next().unwrap_or("");
+        let short: String = line.chars().take(220).collect();
+        out += &format!("  {} · {} · {} · {}{}\n", i["kind"].as_str().unwrap_or("?"), ago(now_ms, i["at_ms"].as_i64().unwrap_or(now_ms)),
+            i["id"].as_str().unwrap_or("?"), short, if line.chars().count() > 220 { "…" } else { "" });
+    }
+    out
+}
+
 /// The FOLD block after WHO I AM: each page whole with its id and title; what was cut, named; the problems, named. No
 /// fold records, no block.
 pub fn fold_render(f: &Value) -> String {
@@ -1898,11 +1995,11 @@ pub fn fold_render(f: &Value) -> String {
 }
 
 /// The citations of a field, each labelled by who wrote the cited record (checked when the head was written). A
-/// citation is a record, not a verification of the field's text: the field stays self-declared (Emmy).
+/// citation is a record, not a verification of the field's text: the field stays self-declared (a seat).
 fn sources_line(refs: &Value) -> Option<String> {
     let rs = refs.as_array().filter(|r| !r.is_empty())?;
     Some(rs.iter().map(|r| format!("{} ({})", r["id"].as_str().unwrap_or("?"), match r["by"].as_str() {
-        Some("owner") => "a Blaze record".to_string(), Some("self") => "my record".to_string(), Some(o) => format!("by {o}"), None => "?".into() })).collect::<Vec<_>>().join(" · "))
+        Some("owner") => "an owner record".to_string(), Some("self") => "my record".to_string(), Some(o) => format!("by {o}"), None => "?".into() })).collect::<Vec<_>>().join(" · "))
 }
 
 /// The WHO I AM block: problems first, then every field whole with its sources, then the verified persona whole.
@@ -1911,7 +2008,7 @@ pub fn identity_render(i: &Value, now_ms: i64, handle: &str) -> String {
 }
 
 /// An identity's problems, one line each, except the same refusal about several records, which is one line naming them all
-/// (Blaze, 31 Oct 2026: three identical "is not a server-verified write" lines in his brief).
+/// (the owner, 31 Oct 2026: three identical "is not a server-verified write" lines in his brief).
 fn problem_lines(problems: &Value) -> String {
     let all: Vec<&str> = problems.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     let mut groups: Vec<(String, Vec<&str>)> = vec![];
@@ -2003,12 +2100,54 @@ pub fn tell_choice_text(options: &[String], recommend: usize, why: &str) -> Stri
     format!("Options:\n{list}\nI recommend {recommend}: {}", why.trim())
 }
 
+/// The words of a tick-box decide (cargo `multi: true`): every box numbered, the ones the asker would tick marked, and why.
+pub fn tell_ticks_text(options: &[String], ticks: &[usize], why: &str) -> String {
+    let list = options.iter().enumerate()
+        .map(|(i, o)| format!("{}) {o}{}", i + 1, if ticks.contains(&(i + 1)) { " (recommended)" } else { "" }))
+        .collect::<Vec<_>>().join("\n");
+    let mine = if ticks.is_empty() { "none".to_owned() } else { ticks.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ") };
+    format!("Tick any:\n{list}\nI would tick {mine}: {}", why.trim())
+}
+
+/// Makes a decide's cargo a tick-box decide: `multi: true` and `recommendation: {options, labels, why}`, the boxes the asker
+/// would tick (ascending; empty when they would tick none). Returns the words that say the same in the text.
+pub fn add_ticks(cargo: &mut Value, ticks: &[usize], why: &str) -> anyhow::Result<String> {
+    let options: Vec<String> = cargo["options"].as_array().map(|a| a.iter().filter_map(|o| o.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+    let why = why.trim();
+    let mut ticks = ticks.to_vec();
+    ticks.sort_unstable();
+    ticks.dedup();
+    if let Some(n) = ticks.iter().find(|n| **n == 0 || **n > options.len()) { anyhow::bail!("tick {n}: pick from the {} options, numbered from 1", options.len()); }
+    if why.is_empty() || why.chars().count() > TELL_WHY_CHARS { anyhow::bail!("why: one plain sentence, 1 to {TELL_WHY_CHARS} characters"); }
+    let obj = cargo.as_object_mut().ok_or_else(|| anyhow::anyhow!("a decide needs a JSON object cargo"))?;
+    obj.insert("multi".into(), json!(true));
+    obj.insert("recommendation".into(), json!({"options": ticks, "labels": ticks.iter().map(|n| options[*n - 1].clone()).collect::<Vec<_>>(), "why": why}));
+    Ok(tell_ticks_text(&options, &ticks, why))
+}
+
+/// The value of a `picks:` tag from what a caller gave: numbers (any order, joined by commas or spaces) or `none`.
+pub fn picks_tag(raw: &str) -> anyhow::Result<String> {
+    let raw = raw.trim();
+    if raw.eq_ignore_ascii_case("none") { return Ok("picks:none".into()); }
+    let mut list: Vec<u32> = raw.split(|c: char| c == ',' || c.is_whitespace()).filter(|p| !p.is_empty())
+        .map(|p| p.parse::<u32>().map_err(|_| anyhow::anyhow!("picks: option numbers joined by commas, or none; got {p:?}"))).collect::<anyhow::Result<_>>()?;
+    list.sort_unstable();
+    list.dedup();
+    if list.is_empty() || list[0] == 0 { anyhow::bail!("picks: option numbers from 1, joined by commas, or none"); }
+    Ok(format!("picks:{}", list.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",")))
+}
+
 /// Puts the asker's pick into a decide's cargo (`recommendation: {option, label, why}`) and returns the words that say the
 /// same in the text, for voice and for readers that ignore cargo. Refuses a pick outside the options or a missing why.
 /// The words for a decide whose cargo already carries `options` and `recommendation`: the same text add_recommendation writes,
-/// so voice and readers that ignore cargo always hear the pick the Bridge marks (Emmy's review of e1428bb).
+/// so voice and readers that ignore cargo always hear the pick the Bridge marks (a seat's review of e1428bb).
 pub fn recommendation_words(cargo: &Value) -> Option<String> {
     let options: Vec<String> = cargo["options"].as_array()?.iter().filter_map(|o| o.as_str().map(str::to_owned)).collect();
+    if cargo["multi"].as_bool() == Some(true) {
+        let ticks: Vec<usize> = cargo["recommendation"]["options"].as_array()?.iter().map(|n| n.as_u64().map(|n| n as usize)).collect::<Option<_>>()?;
+        let why = cargo["recommendation"]["why"].as_str()?;
+        return ticks.iter().all(|n| *n >= 1 && *n <= options.len()).then(|| tell_ticks_text(&options, &ticks, why));
+    }
     let n = cargo["recommendation"]["option"].as_u64()? as usize;
     let why = cargo["recommendation"]["why"].as_str()?;
     (n >= 1 && n <= options.len()).then(|| tell_choice_text(&options, n, why))
@@ -2040,7 +2179,7 @@ pub fn tell_problems(head: &str, ask: &str, options: &[String], by: Option<&str>
             if !(2..=6).contains(&options.len()) { out.push(format!("a decide needs 2 to 6 --option, got {}", options.len())); }
             for o in options.iter().filter(|o| o.chars().count() > TELL_OPTION_CHARS) { out.push(format!("option over {TELL_OPTION_CHARS} characters: {o:?}")); }
             if by.is_none_or(|b| b.trim().is_empty()) { out.push("a decide needs --by (when it is due)".into()); }
-            // Blaze, 23 Oct: "you are saying decision in bridge but I get no recommendations and options". A decide
+            // The owner, 23 Oct: "you are saying decision in bridge but I get no recommendations and options". A decide
             // without the seat's own pick hands him the thinking; it names one option and says why.
             match recommend {
                 None => out.push("a decide needs --recommend <n>: the option you would pick, numbered from 1".into()),
@@ -2146,7 +2285,7 @@ pub fn procedure_problems(p: &Value) -> Vec<String> {
     out
 }
 
-fn procedure_cargo(rec: &Value) -> Value {
+pub fn procedure_cargo(rec: &Value) -> Value {
     match &rec["cargo"] { Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null), v => v.clone() }
 }
 
@@ -2263,6 +2402,28 @@ pub fn canon_cited_ids(c: &Value) -> Vec<String> {
     for r in c["rules"].as_array().into_iter().flatten() { add(&r["sources"]); add(&r["supersedes"]); }
     for o in c["open"].as_array().into_iter().flatten() { if o["ask"].is_string() { add(&json!([o["ask"]])); } }
     out
+}
+
+/// The hash a canon receipt names: sha256 of the canon's bytes as written (its cargo, serialised once).
+pub fn canon_hash(c: &Value) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(c.to_string().as_bytes()))
+}
+
+/// What a new canon changes against the previous one, by rule id: `added`, `removed`, and `changed` (text, kind or
+/// scope differ). A receipt names the counts; `--json` prints the ids.
+pub fn canon_diff(prev: Option<&Value>, next: &Value) -> Value {
+    let rules = |c: &Value| -> Vec<(String, Value)> {
+        c["rules"].as_array().into_iter().flatten()
+            .map(|r| (r["id"].as_str().unwrap_or("").to_string(), json!({"kind": r["kind"], "scope": r["scope"], "text": r["text"]})))
+            .collect()
+    };
+    let a = prev.map(rules).unwrap_or_default();
+    let b = rules(next);
+    let added: Vec<&str> = b.iter().filter(|(id, _)| !a.iter().any(|(x, _)| x == id)).map(|(id, _)| id.as_str()).collect();
+    let removed: Vec<&str> = a.iter().filter(|(id, _)| !b.iter().any(|(x, _)| x == id)).map(|(id, _)| id.as_str()).collect();
+    let changed: Vec<&str> = b.iter().filter(|(id, v)| a.iter().any(|(x, w)| x == id && w != v)).map(|(id, _)| id.as_str()).collect();
+    json!({"added": added, "removed": removed, "changed": changed})
 }
 
 /// A seat's canon (docs/CANON.md): the newest server-verified `canon/1` it wrote in its own room, as
@@ -2421,7 +2582,7 @@ pub fn ago(now_ms: i64, at_ms: i64) -> String {
 
 /// The brief as one typed object: what the MCP tool returns as `structuredContent` (what Claude Code hands the model),
 /// what a UI renders, and what `brief_render` prints. Every time in it is relative to `now`, the Oracle's clock.
-/// `full` lists every open head and card; otherwise they are counted (Blaze, 2026-10-01: every line of a brief is paid
+/// `full` lists every open head and card; otherwise they are counted (the owner, 2026-10-01: every line of a brief is paid
 /// for again after each compaction).
 pub fn brief_value(door: &dyn Door, full: bool) -> Result<Value> {
     let who = door.get("/whoami")?;
@@ -2440,9 +2601,12 @@ pub fn brief_value(door: &dyn Door, full: bool) -> Result<Value> {
     let identity_head = last_identity(door, &handle).unwrap_or(Value::Null);
     // The fold pages, whole, only when there is a head to fold into (docs/IDENTITY.md "The fold").
     let identity_fold = if identity_head["head"].is_object() { fold_pages(door, &handle) } else { Value::Null };
+    let identity_grown = if identity_head["head"].is_object() { grown_since(door, &handle, identity_head["at_ms"].as_i64().unwrap_or(0)) } else { Value::Null };
     // The Bridge cadence (docs/BRIDGE-CONTRACT.md): this seat's newest message addressed to the owner.
-    let bridge = if handle == "blaze" { Value::Null } else {
-        door.get("/search?tag=to%3Ablaze&limit=50").ok()
+    // The owner is this Oracle's own, read from its registry; a seat that cannot read it (a public seat) has no Bridge line.
+    let owner = owner_handle(door).ok();
+    let bridge = if owner.as_deref().is_none_or(|o| o == handle) { Value::Null } else {
+        door.get(&format!("/search?tag={}&limit=50", enc(&format!("to:{}", owner.as_deref().unwrap_or_default())))).ok()
             .and_then(|p| p["items"].as_array().and_then(|a| a.iter().find(|i| i["author"].as_str() == Some(handle.as_str())).cloned()))
             .map(|i| json!({"id": i["id"], "at_ms": i["created_ms"]})).unwrap_or(json!({"none": true}))
     };
@@ -2466,16 +2630,17 @@ pub fn brief_value(door: &dyn Door, full: bool) -> Result<Value> {
     let inbox_asks = asks_value(&asks, false);
     let rows: Vec<Value> = inbox_asks["open"].as_array().cloned().unwrap_or_default().iter().map(|r| json!({
         "id": r["id"], "room": r["room"], "from": r["author"], "ask": r["ask"], "state": r["state"],
-        "age": ago(now, r["created_ms"].as_i64().unwrap_or(now)), "overdue": r["overdue"] == true, "card": r["card"], "gap": r["gap"]})).collect();
+        "created_ms": r["created_ms"], "age": ago(now, r["created_ms"].as_i64().unwrap_or(now)), "overdue": r["overdue"] == true, "card": r["card"], "gap": r["gap"]})).collect();
     let fold = door.get("/fold?limit=1").unwrap_or(Value::Null);
     let elsewhere: serde_json::Map<String, Value> = fold["pending"].as_object().cloned().unwrap_or_default();
     let total: i64 = elsewhere.values().filter_map(Value::as_i64).sum();
     // A seat scoped to its rooms may not read the heads (the seat-scope guard refuses GET /states); its brief is still a
     // brief: the heads are said to be closed to it, never the whole brief refused (Dot, 4 Nov 2026: `ox brief` was a 403).
-    let (heads, heads_error): (Vec<Value>, Value) = match door.get(&format!("/states?owner={}", enc(&handle))) {
-        Ok(v) => (v["heads"].as_array().cloned().unwrap_or_default().into_iter().filter(|h| h["state"].as_str() != Some("done")).collect(), Value::Null),
+    let (all_heads, heads_error): (Vec<Value>, Value) = match door.get(&format!("/states?owner={}", enc(&handle))) {
+        Ok(v) => (v["heads"].as_array().cloned().unwrap_or_default(), Value::Null),
         Err(e) => (vec![], json!(format!("{e:#}"))),
     };
+    let heads: Vec<_> = all_heads.iter().filter(|h| !oracle_proto::task::ended(h["state"].as_str().unwrap_or(""))).collect();
     let late = heads.iter().filter(|h| overdue(h["next_touch"].as_str().unwrap_or("—"), now).is_some()).count();
     let cards = door.get(&format!("/cards?owner={}&status=open", enc(&handle))).ok().filter(|c| c["cards"].is_array());
     let mut by: Vec<(String, usize)> = vec![];
@@ -2489,12 +2654,15 @@ pub fn brief_value(door: &dyn Door, full: bool) -> Result<Value> {
     if !heads_error.is_null() {
         work["error"] = heads_error;
     }
+    // Tasks, not the independently authored NOW/State prose, are the wake's work authority.
+    // Preserve source receipts and timestamps so the bounded projection can order and cite them.
+    work["task_list"] = json!(all_heads);
     if full {
         work["head_list"] = json!(heads.iter().map(|h| json!({"subject": h["subject"], "state": h["state"], "next": h["next_touch"],
             "overdue": overdue(h["next_touch"].as_str().unwrap_or("—"), now)})).collect::<Vec<_>>());
         work["card_list"] = cards.clone().unwrap_or(Value::Null);
     }
-    // What Blaze approved and what waits on his verdict, counted on the server (Rocky's live pass, 1 Nov 2026: the brief read
+    // What the owner approved and what waits on his verdict, counted on the server (a seat's live pass, 1 Nov 2026: the brief read
     // none of the cortex). Asked only of a server that says it counts (whoami features), so an older one is never asked for
     // its whole node list; an unreadable count is said, never zero.
     let cortex = if who["features"].as_array().is_some_and(|f| f.iter().any(|x| x == "cortex_count")) {
@@ -2506,7 +2674,7 @@ pub fn brief_value(door: &dyn Door, full: bool) -> Result<Value> {
     } else {
         json!({"unavailable": "this Oracle does not count its cortex yet (GET /cortex?count=1, 1 Nov 2026)"})
     };
-    // The law every seat wakes with (Noor, 3 Nov 2026): what Blaze approved as Rule, Profile or
+    // The law every seat wakes with (a seat, 3 Nov 2026): what the owner approved as Rule, Profile or
     // Preference, one line each, most linked first; the brief shows LAW_BRIEF_TOP, --full every line. Asked only of a server that
     // serves it (whoami features); an unreadable list is said, never none.
     let law = if who["features"].as_array().is_some_and(|f| f.iter().any(|x| x == "cortex_law")) {
@@ -2525,7 +2693,9 @@ pub fn brief_value(door: &dyn Door, full: bool) -> Result<Value> {
         "now_head": now_head,
         "identity_head": identity_head,
         "identity_fold": identity_fold,
+        "identity_grown": identity_grown,
         "bridge": bridge,
+        "owner": owner,
         "procedures": procedures,
         "canon": canon,
         "resume": resume,
@@ -2542,16 +2712,16 @@ pub fn brief_value(door: &dyn Door, full: bool) -> Result<Value> {
 }
 
 /// The owner's local clock for an answer: the server's (`/whoami` carries it from ORACLE_LOCAL_OFFSET), else this
-/// process's own setting. Rocky, 1 Nov 2026: the MCP brief said `local: null` while /health, /whoami and `ox now` showed
+/// process's own setting. A seat, 1 Nov 2026: the MCP brief said `local: null` while /health, /whoami and `ox now` showed
 /// +05:30, because `ox mcp` runs on the seat's machine, where ORACLE_LOCAL_OFFSET is not set, and read only its own env.
 pub fn local_of(who: &Value, now: i64) -> Value {
     who["local"].as_str().map(str::to_owned).or_else(|| oracle_proto::local_clock_env(now)).map_or(Value::Null, Value::from)
 }
 
 /// An Oracle instant as a reader needs it: "31 Oct 05:44Z" (the year only when it is not this one). The typed object keeps
-/// the exact ISO time; the text spends five words less on every clock (Blaze, 31 Oct 2026).
+/// the exact ISO time; the text spends five words less on every clock (the owner, 31 Oct 2026).
 /// ` · local 10:50 (+05:30)` after a clock line: what the record carries, else the server's own setting, else nothing
-/// (Blaze, 1 Nov 2026: the Oracle needs a UTC clock plus a local clock).
+/// (the owner, 1 Nov 2026: the Oracle needs a UTC clock plus a local clock).
 pub fn local_suffix(carried: &Value, now: i64) -> String {
     match carried.as_str().map(str::to_owned).or_else(|| oracle_proto::local_clock_env(now)) {
         Some(l) => format!(" · local {l}"),
@@ -2568,45 +2738,21 @@ pub fn short_at(iso: &str) -> String {
     if this_year.as_deref() == Some(y) { format!("{day} {mon} {hm}Z") } else { format!("{day} {mon} {y} {hm}Z") }
 }
 
-/// What the MCP hands the model for a brief (Blaze, 31 Oct 2026: the brief's structured object was 1.5 MB, 86% of it the
+/// What the MCP hands the model for a brief (the owner, 31 Oct 2026: the brief's structured object was 1.5 MB, 86% of it the
 /// State's evidence, every revision's signed envelope, so Claude Code could not take it at all). The State as the model
 /// needs it, the canon and the persona by id (whole: ox canon, ox identity), the asks and my asks capped with their
 /// counts, the RESUME cut with its id to read it whole. `full: true` keeps the whole object.
 pub fn brief_compact(b: &Value) -> Value {
-    let mut v = b.clone();
-    v["state"] = compact_state(&b["state"]);
-    if b["canon"].is_object() {
-        v["canon"] = json!({"id": b["canon"]["id"], "author": b["canon"]["author"], "created_ms": b["canon"]["created_ms"],
-            "rules": b["canon"]["canon"]["rules"].as_array().map(Vec::len), "whole": "ox canon"});
-    }
-    if b["identity_head"].is_object() {
-        v["identity_head"] = json!({"id": b["identity_head"]["id"], "at_ms": b["identity_head"]["at_ms"],
-            "persona": b["identity_head"]["head"]["persona"].as_str().or(b["identity_head"]["persona"]["id"].as_str()),
-            "problems": b["identity_head"]["problems"], "whole": "ox identity"});
-    }
-    if let Some(rows) = b["asks"]["rows"].as_array().filter(|r| r.len() > BRIEF_ASKS) {
-        v["asks"]["rows"] = json!(rows[..BRIEF_ASKS]);
-        v["asks"]["more"] = json!(rows.len() - BRIEF_ASKS);
-    }
-    for key in ["answered", "old", "open"] {
-        if let Some(rows) = b["mine"][key].as_array().filter(|r| r.len() > 10) {
-            v["mine"][key] = json!(rows[..10]);
-            v["mine"][format!("{key}_more")] = json!(rows.len() - 10);
-        }
-    }
-    if let Some(t) = b["resume"]["text"].as_str().filter(|t| t.chars().count() > 4000) {
-        v["resume"]["text"] = json!(format!("{} …", t.chars().take(4000).collect::<String>()));
-        v["resume"]["cut"] = json!(true);
-    }
-    v
+    wake::compact(b)
 }
 
-/// How many asks the brief lists, in its object and its text, unless `full` (Rocky's live pass, 1 Nov 2026 07:15Z: the MCP
+/// How many asks the brief lists, in its object and its text, unless `full` (a seat's live pass, 1 Nov 2026 07:15Z: the MCP
 /// brief carried 20 ask rows; the inbox is where they are read). The rest is counted (`asks.more`, and by room in the text).
 pub const BRIEF_ASKS: usize = 10;
 
 /// The brief as text, from the typed object.
 pub fn brief_render(b: &Value, full: bool) -> String {
+    if !full { return wake::render(&wake::compact(b)); }
     let mut out = String::new();
     let handle = b["seat"].as_str().unwrap_or("?");
     let now = b["now_ms"].as_i64().unwrap_or_else(now_ms);
@@ -2620,13 +2766,15 @@ pub fn brief_render(b: &Value, full: bool) -> String {
     if !b["identity_head"].is_null() {
         out += &identity_render_with(&b["identity_head"], now, handle, full);
         out += &fold_render(&b["identity_fold"]);
+        out += &grown_render(&b["identity_grown"], now);
     }
+    let owner = b["owner"].as_str().unwrap_or("owner");
     if b["bridge"]["none"] == true {
-        out += "BRIDGE     nothing to @blaze on record: every answer to him is ox tell \"<head>\" (docs/BRIDGE-CONTRACT.md)\n";
+        out += &format!("BRIDGE     nothing to @{owner} on record: every answer to the owner is ox tell \"<head>\" (docs/BRIDGE-CONTRACT.md)\n");
     } else if let Some(at) = b["bridge"]["at_ms"].as_i64() {
         let late = now - at > 30 * 60_000;
-        out += &format!("BRIDGE     last to @blaze {} · {}{}\n", ago(now, at), b["bridge"]["id"].as_str().unwrap_or("?"),
-            if late { " · OVERDUE: tell him where things stand (ox tell)" } else { "" });
+        out += &format!("BRIDGE     last to @{owner} {} · {}{}\n", ago(now, at), b["bridge"]["id"].as_str().unwrap_or("?"),
+            if late { " · OVERDUE: tell the owner where things stand (ox tell)" } else { "" });
     }
     match &b["procedures"] {
         Value::Array(ps) if !ps.is_empty() => out += &format!("PROCEDURES {} on record, read one whole before doing it: ox procedure <name> · {}\n", ps.len(),
@@ -2717,14 +2865,14 @@ pub fn brief_render(b: &Value, full: bool) -> String {
     }
     let c = &b["cortex"];
     if c["approved_nodes"].is_u64() {
-        out += &format!("CORTEX     {} approved nodes · {} marks waiting on Blaze's verdict — oracle_cortex op=nodes top=10\n", c["approved_nodes"], c["pending_marks"]);
+        out += &format!("CORTEX     {} approved nodes · {} marks waiting on the owner's verdict — oracle_cortex op=nodes top=10\n", c["approved_nodes"], c["pending_marks"]);
     } else if let Some(e) = c["error"].as_str() {
         out += &format!("CORTEX     could not be counted: {e}\n");
     }
     let law = &b["law"];
     if let Some(lines) = law["lines"].as_array() {
         let (total, shown) = (law["total"].as_u64().unwrap_or(0), lines.len() as u64);
-        out += &format!("LAW        {total} readings Blaze approved as Rule, Profile or Preference{}\n",
+        out += &format!("LAW        {total} readings the owner approved as Rule, Profile or Preference{}\n",
             if shown < total { format!(" · the {shown} most linked here; every one: ox brief --full") } else { String::new() });
         for l in lines {
             let code = l["code"].as_str().unwrap_or("?");
@@ -2751,7 +2899,7 @@ pub fn brief_with(door: &dyn Door, full: bool) -> Result<String> {
 }
 
 /// Text given whole in one inbox call, in bytes. A message that does not fit is listed by its header and size, with its
-/// id to read it whole: whole or none, never cut (Blaze), and bounded (Emmy: urgent items within a budget, lossless fetch).
+/// id to read it whole: whole or none, never cut (the owner), and bounded (a seat: urgent items within a budget, lossless fetch).
 pub const INBOX_TEXT_BUDGET: usize = 6_000;
 
 /// What an inbox call marks read.
@@ -2764,7 +2912,7 @@ pub enum Ack {
 }
 
 /// The inbox as one typed object (the MCP structuredContent): the Oracle clock; what is addressed to the seat, whole;
-/// everything else counted per room (Blaze, 2026-10-01: whole text or none, and a room named once, not per line).
+/// everything else counted per room (the owner, 2026-10-01: whole text or none, and a room named once, not per line).
 /// `ack` marks exactly the page this answer was built from.
 pub fn inbox_value(door: &dyn Door, limit: i64, ack: Ack, older: bool) -> Result<Value> {
     let who = door.get("/whoami")?;
@@ -2786,12 +2934,12 @@ pub fn inbox_value(door: &dyn Door, limit: i64, ack: Ack, older: bool) -> Result
     let unread: Vec<Value> = v["unread_for_me"].as_array().cloned().unwrap_or_default();
     let mut mine: Vec<Value> = unread.clone();
     mine.extend(page_mine.into_iter().filter(|i| !unread.iter().any(|u| u["id"] == i["id"])));
-    // The limit bounds what is addressed to me too (Rocky's live pass, 1 Nov 2026); the rest is counted and, below, never marked read.
+    // The limit bounds what is addressed to me too (a seat's live pass, 1 Nov 2026); the rest is counted and, below, never marked read.
     let mine_total = mine.len();
     let mine_cut = mine.split_off(rows_max.min(mine.len()));
     let tag = |i: &Value, p: &str| i["tags"].as_array().into_iter().flatten().filter_map(Value::as_str).find_map(|t| t.strip_prefix(p).map(str::to_owned));
     let mut spent = 0usize;
-    // Every addressed message on this page is listed (Emmy, #59: a cap here plus a page-wide ack lost the rest).
+    // Every addressed message on this page is listed (a seat, #59: a cap here plus a page-wide ack lost the rest).
     let whole: Vec<Value> = mine.iter().map(|i| {
         let text = i["content"].as_str().unwrap_or("");
         // The first always comes whole; after it, whole while the budget lasts, else none (never a cut).
@@ -2869,7 +3017,7 @@ pub fn inbox_value(door: &dyn Door, limit: i64, ack: Ack, older: bool) -> Result
         "for_me": whole,
         "rooms": rooms.into_iter().map(|(_, e)| e).collect::<Vec<_>>(),
         "marks": marks, "acked": acked,
-        // What a scoped page is, said plainly (Emmy's review of e76f1aa): recent history of the seat's own rooms, bounded per
+        // What a scoped page is, said plainly (a seat's review of e76f1aa): recent history of the seat's own rooms, bounded per
         // room; a reply or annotation takes a task off it but does not complete the task. Not a complete ledger of pending work.
         "scoped": if scoped { json!(format!("history of your rooms, the last {} records of each: a task you replied to leaves this page but is not thereby done; this is not a complete list of pending work", limit.clamp(1, 200))) } else { Value::Null },
         "budget": budget(ask_rows + whole.len(), ask_cut + older_unlisted + mine_cut.len(), (!more.is_empty()).then(|| more.join("; "))),
@@ -2894,7 +3042,7 @@ fn fold_or_rooms(door: &dyn Door, limit: i64, who: &Value) -> Result<Value> {
                 let mut got: Vec<Value> = page["items"].as_array().cloned().unwrap_or_default();
                 got.sort_by_key(|i| i["created_ms"].as_i64().unwrap_or(0));
                 // What I have answered: a record of mine that replies to it. Any other word of mine (a progress line, a diary) is
-                // not an answer and leaves an addressed task listed (Emmy's review of b46d543). An annotation is not on a room page
+                // not an answer and leaves an addressed task listed (a seat's review of b46d543). An annotation is not on a room page
                 // (the search page lists no annotate records; Dot's review), so it cannot take a task off; a tag may carry an @.
                 let tags_of = |i: &Value| i["tags"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<String>>();
                 let answered: std::collections::BTreeSet<String> = got.iter().filter(|i| i["author"].as_str() == Some(me.as_str()))
@@ -2930,7 +3078,7 @@ fn fold_or_rooms(door: &dyn Door, limit: i64, who: &Value) -> Result<Value> {
     }
 }
 
-/// How many inbox rows an MCP call answers when it names no limit (Rocky's live pass, 1 Nov 2026 07:15Z: `oracle_inbox
+/// How many inbox rows an MCP call answers when it names no limit (a seat's live pass, 1 Nov 2026 07:15Z: `oracle_inbox
 /// mine=true limit=5` answered 86 KB, 200 open asks whole; the limit bounded only the fold's page).
 pub const INBOX_LIMIT: i64 = 20;
 
@@ -2965,7 +3113,7 @@ pub fn inbox_mcp(door: &dyn Door, a: &Value, ack: Ack) -> Result<Value> {
 }
 
 /// The inbox as text, from the typed object.
-/// WORLD STATE (`GET /world`, schema world/1; Blaze, 1 Nov 2026, via Noor; Noor's schema):
+/// WORLD STATE (`GET /world`, schema world/1; the owner, 1 Nov 2026, via a seat; a seat's schema):
 /// the page the server composes from signed heads. An Oracle without the route is
 /// told so by name, never answered with an empty world.
 pub fn world_value(door: &dyn Door) -> Result<Value> {
@@ -2979,7 +3127,7 @@ pub fn world_value(door: &dyn Door) -> Result<Value> {
     }
 }
 
-/// The ceiling of the world page's text, in bytes (Noor's schema: under 1,500 tokens).
+/// The ceiling of the world page's text, in bytes (a seat's schema: under 1,500 tokens).
 pub const WORLD_TEXT_MAX: usize = 6_000;
 /// One line of the world page, at most this many bytes, cut at a character with an ellipsis.
 const WORLD_LINE: usize = 92;
@@ -3084,7 +3232,7 @@ pub fn brief_where(a: &Value) -> Result<&'static str> {
     }
 }
 
-/// The waking read (`GET /delta`, schema delta/1; Blaze, 1 Nov 2026: food for an agent is the diff between the world's
+/// The waking read (`GET /delta`, schema delta/1; the owner, 1 Nov 2026: food for an agent is the diff between the world's
 /// last known state and its current state): what changed for this seat since `since` (an OBS id or code, a time, a span
 /// like `6h`), or since its last RESUME. The MCP tool `oracle_delta` and `ox delta` both print `delta_render` of this.
 pub fn delta_value(door: &dyn Door, since: Option<&str>) -> Result<Value> {
@@ -3094,6 +3242,18 @@ pub fn delta_value(door: &dyn Door, since: Option<&str>) -> Result<Value> {
         None => "/delta".to_string(),
     };
     door.get(&path)
+}
+
+/// `oracle_rooms` as text: the rooms this seat may read, one line each, from `GET /rooms/mine` (roomview.rs). Only what the server
+/// listed is printed; a room it left out is not named here, because the server does not name it either.
+pub fn rooms_render(v: &Value) -> String {
+    let rooms = v["rooms"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let mut out = format!("ROOMS      {} may read ({} may write)\n", rooms.len(), rooms.iter().filter(|r| r["write"] == true).count());
+    for r in rooms {
+        out += &format!("  #{} · {} · {}\n", r["room"].as_str().unwrap_or("?"), r["visibility"].as_str().unwrap_or("?"), if r["write"] == true { "read, write" } else { "read only" });
+    }
+    out += "A room not listed here is one you cannot read; do not try it to find out.\n";
+    out
 }
 
 /// `delta_value` as one dated page: ROOMS, ASKS, WORDS, MACHINE, every line naming the record it came from.
@@ -3246,13 +3406,13 @@ pub fn msg_value(o: &Value, now: i64, whole: bool, cargo: bool) -> Value {
         "intent": first("intent:"), "ask": first("ask:").filter(|a| a != "none"),
         "to": tags.iter().filter_map(|t| t.strip_prefix("to:")).collect::<Vec<_>>(),
         "links": tags.iter().filter(|t| LINK_TAGS.iter().any(|p| t.starts_with(p))).collect::<Vec<_>>(),
-        // Every signed tag, beside the links picked out of them (Pythia, 1 Nov 2026: "oracle_get and oracle_read don't show a
+        // Every signed tag, beside the links picked out of them (a seat, 1 Nov 2026: "oracle_get and oracle_read don't show a
         // message's tags"; a reader filtering by tag could not see the tag it filtered on).
         "tags": tags,
         "bytes": text.len(), "text": if whole { json!(text) } else { Value::Null },
     });
     // Server-derived state and provenance, by name: presentation must not turn an answered, superseded or annotated
-    // message back into an apparently new request (Emmy, 44ffaed), and the record's shape is this list, not whatever
+    // message back into an apparently new request (a seat, 44ffaed), and the record's shape is this list, not whatever
     // the server adds next (every field here is paid for on every read).
     for key in MSG_STATE_FIELDS {
         if let Some(v) = o.get(key).filter(|v| !v.is_null()) {
@@ -3484,11 +3644,18 @@ pub fn typed_read(door: &dyn Door, name: &str, a: &Value) -> Option<Result<Typed
                     _ => (text_of(a, "query")?, a["room"].as_str().map(str::to_owned)),
                 };
                 let limit = a["limit"].as_i64().unwrap_or(if name == "oracle_about" { 15 } else { 10 });
-                let v = door.get(&format!("/search?q={}&limit={limit}{}", enc(&q), room.as_ref().map(|r| format!("&channel={}", enc(r))).unwrap_or_default()))?;
+                let include_archived = a["include_archived"].as_bool().unwrap_or(false);
+                let as_of = a["as_of"].as_str().filter(|s| !s.trim().is_empty());
+                let v = door.get(&recall_path(&q, room.as_deref(), limit, include_archived, as_of))?;
+                let not_considered = v["not_considered"].clone();
+                let scope_line = if not_considered.is_object() {
+                    format!("NOT CONSIDERED: {} archived rooms, {} records; include_archived=true to search them.\n",
+                        not_considered["rooms"], not_considered["records"])
+                } else { String::new() };
                 let hits = v["hits"].as_array().cloned().unwrap_or_default();
                 // Gists are the default for oracle_recall (2026-10-10, 95 questions, one caller, all searches with meaning:
                 // picks from gists 51 right first vs 47 from whole texts, at about a third of the bytes); gist: false for whole texts.
-                // The server's word on whether anything is on record at all (Round 50 ask 6); `found` goes unsaid.
+                // The server's word on whether anything is on record at all (an earlier review); `found` goes unsaid.
                 let prior = v["prior"].clone();
                 let prior_line = prior["says"].as_str().filter(|_| prior["verdict"] != "found").map(|s| format!("{s}\n")).unwrap_or_default();
                 if a["gist"] != false && name == "oracle_recall" {
@@ -3501,7 +3668,8 @@ pub fn typed_read(door: &dyn Door, name: &str, a: &Value) -> Option<Result<Typed
                             if engine.is_empty() { String::new() } else { format!(" ({engine})") },
                             gists.iter().enumerate().map(|(i, g)| gist_render(i + 1, g)).collect::<String>())
                     };
-                    return Ok(Typed { value: json!({"now": oracle_proto::iso_ms(now), "query": q, "room": room, "engine": engine, "prior": prior, "gists": gists}), text });
+                    return Ok(Typed { value: json!({"now": oracle_proto::iso_ms(now), "query": q, "room": room, "engine": engine, "prior": prior, "gists": gists,
+                        "include_archived":include_archived,"as_of":as_of,"not_considered":not_considered}), text: format!("{text}{scope_line}") });
                 }
                 let mut msgs = msgs_value(&hits, now, READ_TEXT_BUDGET);
                 for (m, h) in msgs.iter_mut().zip(&hits) {
@@ -3526,20 +3694,21 @@ pub fn typed_read(door: &dyn Door, name: &str, a: &Value) -> Option<Result<Typed
                         msgs.iter().map(|m| format!("{:.2} {}{}", m["score"].as_f64().unwrap_or(0.0), msg_render(m),
                             m["match_hint"].as_str().map(|h| format!("   [{h}]\n")).unwrap_or_default())).collect::<String>())
                 };
-                let text = format!("{prior_line}{text}");
-                Typed { value: json!({"now": oracle_proto::iso_ms(now), "query": q, "room": room, "engine": engine, "prior": prior, "hits": msgs}), text }
+                let text = format!("{prior_line}{text}{scope_line}");
+                Typed { value: json!({"now": oracle_proto::iso_ms(now), "query": q, "room": room, "engine": engine, "prior": prior, "hits": msgs,
+                    "include_archived":include_archived,"as_of":as_of,"not_considered":not_considered}), text }
             }
             _ => unreachable!(),
         })
     };
-    let mode = name == "oracle_recall" && (a["where"].as_bool() == Some(true) || a["terms"].as_bool() == Some(true));
+    let mode = name == "oracle_recall" && ["where", "terms", "answerable"].iter().any(|key| a[*key].as_bool() == Some(true));
     (matches!(name, "oracle_read" | "oracle_get" | "oracle_thread" | "oracle_recall" | "oracle_query" | "oracle_about" | "oracle_file") && !mode).then(run)
 }
 
 /// The characters of a gist's passage: enough to judge a hit, small enough that ten fit in one screen.
 pub const GIST_CHARS: usize = 240;
 
-/// One search hit as a short entry to choose from (Round 66: a caller picking from
+/// One search hit as a short entry to choose from (an earlier review: a caller picking from
 /// the top 10 put the right answer first 11 more times in 95 than the server's order): id, room, signer, date, what
 /// replaced it, how many copies it stands for, and the passage that matched (the matched span with some context when
 /// the server located it in the text, else the opening), on one line.
@@ -3578,7 +3747,7 @@ pub fn gist_of(h: &Value) -> Value {
     if h["edges"].is_object() {
         g["edges"] = h["edges"].clone();
     }
-    // Approved by Blaze (Brain cases): marked, with its labels, and its note as the passage, the reading he approved in
+    // Approved by the owner (Brain cases): marked, with its labels, and its note as the passage, the reading he approved in
     // a few lines (31 Oct 2026: approved readings are "the first most important things that show up in Oracle").
     if h["approved"] == true {
         g["approved"] = json!(true);
@@ -3597,7 +3766,7 @@ pub fn gist_of(h: &Value) -> Value {
     if let Some(c) = h["cited_by"]["count"].as_u64().filter(|c| *c > 0) {
         g["cited_by"] = json!(c);
     }
-    // This object is what Claude Code hands the model (Blaze, 31 Oct 2026, "inspect the index and state tools": the snippet
+    // This object is what Claude Code hands the model (the owner, 31 Oct 2026, "inspect the index and state tools": the snippet
     // repeated the passage and the title repeated both). Each fact once: the snippet is the passage; a title that is the
     // passage's opening, the plain message class, a model author and a thread nobody answered say nothing.
     if let Some(o) = g.as_object_mut() {
@@ -3621,7 +3790,7 @@ pub fn gist_of(h: &Value) -> Value {
     g
 }
 
-/// A hit's links on one line (Round 50 ask 7): the ids it points at, and how many point back, with the newest of each.
+/// A hit's links on one line (an earlier review): the ids it points at, and how many point back, with the newest of each.
 fn edge_line(e: &Value) -> String {
     let mut out = Vec::new();
     if let Some(r) = e["reply_to"].as_str() {
@@ -3680,10 +3849,6 @@ pub fn gist_render(n: usize, g: &Value) -> String {
 
 // ── the tools ────────────────────────────────────────────────────────────────────────────────
 
-fn recall(door: &dyn Door, query: &str, room: Option<&str>, limit: i64) -> Result<String> {
-    recall_in(door, query, room, limit, false, None)
-}
-
 /// `expires:` from a span (`48h`, `7d`, `90m`) or a unix ms, as a unix ms (docs/ARCHIVE.md).
 pub fn expires_ms(spec: &str, now_ms: i64) -> Result<i64> {
     let s = spec.trim();
@@ -3703,32 +3868,14 @@ pub fn expires_ms(spec: &str, now_ms: i64) -> Result<i64> {
     Ok(now_ms + ms)
 }
 
-fn recall_in(door: &dyn Door, query: &str, room: Option<&str>, limit: i64, include_archived: bool, as_of: Option<&str>) -> Result<String> {
-    let v = door.get(&format!(
+fn recall_path(query: &str, room: Option<&str>, limit: i64, include_archived: bool, as_of: Option<&str>) -> String {
+    format!(
         "/search?q={}&limit={limit}{}{}{}",
         enc(query),
         room.map(|r| format!("&channel={}", enc(r))).unwrap_or_default(),
         if include_archived { "&include_archived=true" } else { "" },
         as_of.filter(|a| !a.trim().is_empty()).map(|a| format!("&as_of={}", enc(a))).unwrap_or_default()
-    ))?;
-    let hits = v["hits"].as_array().cloned().unwrap_or_default();
-    if hits.is_empty() {
-        return Ok("no hits — try other words before concluding there is no record".into());
-    }
-    Ok(hits
-        .iter()
-        .map(|h| {
-            format!(
-                "{:.2}  {}  #{} {} — {}",
-                h["score"].as_f64().unwrap_or(0.0),
-                h["id"].as_str().unwrap_or(""),
-                h["channel"].as_str().unwrap_or(""),
-                h["author"].as_str().unwrap_or(""),
-                one_line(h["content"].as_str().unwrap_or(""), 300)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n"))
+    )
 }
 
 fn heads_text(heads: &[Value]) -> String {
@@ -3752,14 +3899,14 @@ fn heads_text(heads: &[Value]) -> String {
         .join("\n")
 }
 
-/// What an answer left out and how to get it (Blaze's law COMPRESS, DON'T EXTEND; Rocky's live pass, 1 Nov 2026 07:15Z):
+/// What an answer left out and how to get it (the owner's law COMPRESS, DON'T EXTEND; a seat's live pass, 1 Nov 2026 07:15Z):
 /// `rows` given, `cut` left out, `more` the call that brings them (null when nothing was cut).
 pub fn budget(rows: usize, cut: usize, more: Option<String>) -> Value {
     json!({"rows": rows, "cut": cut, "more": if cut > 0 { more.map_or(Value::Null, Value::from) } else { Value::Null }})
 }
 
-/// How many heads the list form of `oracle_task` answers when no `limit` is given (Rocky's live pass, 1 Nov 2026 07:15Z:
-/// `oracle_task owner=rocky limit=5` answered 129 KB, all 727 of rocky's heads; limit was read only by the registry).
+/// How many heads the list form of `oracle_task` answers when no `limit` is given (a seat's live pass, 1 Nov 2026 07:15Z:
+/// `oracle_task owner=agent limit=5` answered 129 KB, all 727 of a seat's heads; limit was read only by the registry).
 pub const TASK_LIST_LIMIT: usize = 50;
 
 /// The list form of `oracle_task`: an owner's heads (mine by default, `*` everyone's), or a room's, newest-touched first
@@ -3820,6 +3967,15 @@ fn owner_from_registry(registry: &Value) -> Result<String> {
     Ok(owners.into_iter().next().unwrap())
 }
 
+/// The `&roots=` part of a `/threads` query: the roots a caller named, or nothing, so the server applies its own default
+/// (its site's thread_roots, else the registry's owner; site.rs). A client never guesses them.
+pub fn roots_param(given: Option<&str>) -> String {
+    match given.map(str::trim).filter(|g| !g.is_empty()) {
+        Some(g) => format!("&roots={}", enc(g)),
+        None => String::new(),
+    }
+}
+
 /// @owner is a recipient shortcut, resolved before signing. Explicit handles need no registry read.
 pub fn resolve_recipients(door: &dyn Door, mut tags: Vec<String>) -> Result<Vec<String>> {
     if tags.iter().any(|t| t == "to:@owner") {
@@ -3827,9 +3983,16 @@ pub fn resolve_recipients(door: &dyn Door, mut tags: Vec<String>) -> Result<Vec<
         for tag in &mut tags {
             if tag == "to:@owner" { *tag = format!("to:{owner}"); }
         }
-        let mut seen = std::collections::HashSet::new();
-        tags.retain(|tag| seen.insert(tag.clone()));
     }
+    // Explicit --to @seat and MCP to:["@seat"] are the same address as a bare handle.
+    // Normalize before signing; stored signatures and historical tags are never rewritten.
+    for tag in &mut tags {
+        if let Some(handle) = tag.strip_prefix("to:@").filter(|h| !h.is_empty()) {
+            *tag = format!("to:{handle}");
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    tags.retain(|tag| seen.insert(tag.clone()));
     Ok(tags)
 }
 
@@ -3991,9 +4154,24 @@ pub fn parse_since_at(s: &str, now: i64) -> Result<i64> {
 }
 
 /// When an ask is due: `90m`, `2h`, `3d`, a unix time (s or ms), or `2026-10-01[T15:30]` UTC. Shared by `ox say --by` and
-/// `oracle_say` `by`, so a seat on the MCP sets the same expiry the CLI does (Bobby and Taylor, 18 Oct).
+/// `oracle_say` `by`, so a seat on the MCP sets the same expiry the CLI does (a seat and a seat, 18 Oct).
 pub fn parse_by(s: &str) -> Result<i64> {
     parse_by_at(s, now_ms())
+}
+
+/// A deadline (`--by`): a bare date means the END of that day (UTC), and a deadline already past is refused.
+/// On 12 Nov 2026 two decide cards sent with `--by 2026-11-12` were due at 00:00 that morning: they were never
+/// listed as open asks, and the Bridge showed them to the owner as plain text with no option buttons.
+pub fn parse_deadline(s: &str) -> Result<i64> {
+    parse_deadline_at(s, now_ms())
+}
+
+fn parse_deadline_at(s: &str, now: i64) -> Result<i64> {
+    let t = s.trim();
+    let bare_date = t.len() == 10 && t.split('-').count() == 3 && t.chars().all(|c| c.is_ascii_digit() || c == '-');
+    let at = if bare_date { parse_by_at(&format!("{t}T23:59"), now)? + 59_999 } else { parse_by_at(t, now)? };
+    anyhow::ensure!(at > now, "--by {t} is already past: give a later date, or a span like 2h or 3d");
+    Ok(at)
 }
 
 fn parse_by_at(s: &str, now: i64) -> Result<i64> {
@@ -4131,8 +4309,8 @@ fn is_state_field(k: &str) -> bool {
         || [MAP_FIELD, LATEST_AT, ARCHIVED_FIELD].contains(&k)
 }
 
-/// Only the named fields of a State read (Rocky's live pass, 1 Nov 2026 07:15Z: oracle_room_state returned every field with
-/// no way to pick; the #rocky State answered 20 KB for a caller that wanted `next`). The room, its heads and revision count
+/// Only the named fields of a State read (a seat's live pass, 1 Nov 2026 07:15Z: oracle_room_state returned every field with
+/// no way to pick; the #agent State answered 20 KB for a caller that wanted `next`). The room, its heads and revision count
 /// come too, and the state word; a known field that is not set is null, a name the State does not know is listed in
 /// `unknown_fields`. A State that is not trustworthy or not complete says so (read it without fields for the diagnosis).
 fn pick_fields(t: &Typed, names: &[String]) -> Typed {
@@ -4174,7 +4352,7 @@ fn pick_fields(t: &Typed, names: &[String]) -> Typed {
     Typed { value: out, text }
 }
 
-/// The State a model needs (Blaze, 31 Oct 2026: an unset State came back as 1.6 KB of trust plumbing): the room, its head,
+/// The State a model needs (the owner, 31 Oct 2026: an unset State came back as 1.6 KB of trust plumbing): the room, its head,
 /// the fields that are set and what to do. The door's diagnostics (coverage, evidence, client verification, cursors) stay
 /// whole when something is wrong (untrustworthy, incomplete) and when the caller asks with `detail: true`.
 fn compact_state(v: &Value) -> Value {
@@ -4183,7 +4361,7 @@ fn compact_state(v: &Value) -> Value {
     if !healthy {
         return v.clone();
     }
-    // The typed contract stays (Bobby and Emmy, 3 Oct: a harness tells an empty State from an unparsed answer by these).
+    // The typed contract stays (a seat and a seat, 3 Oct: a harness tells an empty State from an unparsed answer by these).
     let mut out = json!({"room": v["room"], "state": v["state"], "heads": v["heads"], "revisions": v["revisions"], "complete": v["complete"],
         "trustworthy": v["trustworthy"], "as_of_seq": v["as_of_seq"]});
     let fields: serde_json::Map<String, Value> = v["fields"].as_object().into_iter().flatten()
@@ -4317,6 +4495,10 @@ pub fn call(door: &dyn Door, name: &str, a: &Value) -> Result<String> {
         let (tool, args) = routed?;
         return call(door, &tool, &args);
     }
+    // Direct CLI/shared callers and MCP use the same projection and filters.
+    if let Some(result) = typed_read(door, name, a) {
+        return result.map(|typed| typed.text);
+    }
     Ok(match name {
         // The modes of the fold (docs/mcp.md): a flag picks what was its own tool; they come first so the guard wins.
         "oracle_recall" if a["where"].as_bool() == Some(true) => call(door, "oracle_where", a)?,
@@ -4339,35 +4521,12 @@ pub fn call(door: &dyn Door, name: &str, a: &Value) -> Result<String> {
         "oracle_brief" | "oracle_state" if brief_where(a)? == "world" => world_render(&world_value(door)?),
         "oracle_brief" | "oracle_state" => brief_with(door, a["full"].as_bool() == Some(true))?,
         "oracle_delta" => delta_render(&delta_value(door, a["since"].as_str())?),
+        "oracle_rooms" => rooms_render(&door.get("/rooms/mine")?),
         // The one inbox (inbox_value): the same object the MCP serves and `ox inbox` prints.
         "oracle_inbox" => {
             let ack = if a["ack"].as_bool() == Some(true) { Ack::Page } else { Ack::No };
             inbox_render(&inbox_mcp(door, a, ack)?)
         }
-        "oracle_read" => {
-            let mut path = format!(
-                "/search?channel={}&limit={}",
-                enc(&text_of(a, "room")?),
-                a["limit"].as_i64().unwrap_or(20)
-            );
-            for k in ["tag", "starts"] {
-                if let Some(x) = a[k].as_str() {
-                    path += &format!("&{k}={}", enc(x));
-                }
-            }
-            let mut items = door.get(&path)?["items"].as_array().cloned().unwrap_or_default();
-            items.reverse();
-            if items.is_empty() {
-                "nothing here".into()
-            } else {
-                items.iter().map(full).collect::<Vec<_>>().join("\n")
-            }
-        }
-        "oracle_get" => full(&door.get(&format!("/search?id={}", enc(&text_of(a, "id")?)))?),
-        "oracle_thread" => thread_text(&door.get(&format!("/threads?id={}", enc(&text_of(a, "id")?)))?),
-        "oracle_recall" => recall_in(door, &text_of(a, "query")?, a["room"].as_str(), a["limit"].as_i64().unwrap_or(10), a["include_archived"].as_bool().unwrap_or(false), a["as_of"].as_str())?,
-        "oracle_query" => recall(door, &text_of(a, "query")?, None, a["limit"].as_i64().unwrap_or(10))?,
-        "oracle_about" => recall(door, &text_of(a, "terms")?, Some(&text_of(a, "room")?), a["limit"].as_i64().unwrap_or(15))?,
         "oracle_say" => {
             let mut tags = list_of(a, "tags");
             let clock = say_clock(door, a, &mut tags)?;
@@ -4393,17 +4552,18 @@ pub fn call(door: &dyn Door, name: &str, a: &Value) -> Result<String> {
                 tags.push(format!("closes:{id}"));
             }
             if let Some(b) = a["by"].as_str() {
-                tags.push(format!("by:{}", parse_by_at(b, clock)?));
+                tags.push(format!("by:{}", parse_deadline_at(b, clock)?));
             }
             let mut cargo = cargo_of(a)?;
             let options = list_of(a, "options");
             if !options.is_empty() {
-                if a["ask"].as_str() != Some("decide") {
-                    bail!("options are for ask decide");
+                if !matches!(a["ask"].as_str(), Some("decide" | "act")) {
+                    bail!("options are for ask decide, or ask act to the owner");
                 }
                 let distinct: std::collections::HashSet<&String> = options.iter().collect();
-                if !(2..=6).contains(&options.len()) || distinct.len() != options.len() || options.iter().any(|o| o.trim().is_empty() || o.chars().count() > 80) {
-                    bail!("options: 2 to 6 distinct choices, each 1 to 80 characters");
+                let most = if a["multi"].as_bool() == Some(true) && a["ask"].as_str() == Some("decide") { 12 } else { 6 };
+                if !(2..=most).contains(&options.len()) || distinct.len() != options.len() || options.iter().any(|o| o.trim().is_empty() || o.chars().count() > 80) {
+                    bail!("options: 2 to {most} distinct choices, each 1 to 80 characters");
                 }
                 let mut c: Value = match cargo.as_deref() { Some(raw) => serde_json::from_str(raw).map_err(|_| anyhow::anyhow!("options need a JSON object cargo"))?, None => json!({}) };
                 let obj = c.as_object_mut().ok_or_else(|| anyhow::anyhow!("options need a JSON object cargo"))?;
@@ -4418,7 +4578,13 @@ pub fn call(door: &dyn Door, name: &str, a: &Value) -> Result<String> {
             let mut text = text_of(a, "room").and(text_of(a, "text"))?;
             if a["ask"].as_str() == Some("decide") {
                 let mut c: Value = cargo.as_deref().and_then(|raw| serde_json::from_str(raw).ok()).unwrap_or_else(|| json!({}));
-                let words = if c.get("recommendation").is_none() {
+                let words = if a["multi"].as_bool() == Some(true) && c.get("recommendation").is_none() {
+                    let ticks: Vec<usize> = a["ticks"].as_array().ok_or_else(|| anyhow::anyhow!("multi needs ticks: the options you would tick, numbered from 1 (an empty list when none)"))?
+                        .iter().filter_map(|n| n.as_u64().map(|n| n as usize)).collect();
+                    let w = add_ticks(&mut c, &ticks, a["why"].as_str().unwrap_or(""))?;
+                    cargo = Some(c.to_string());
+                    w
+                } else if c.get("recommendation").is_none() {
                     let n = a["recommend"].as_u64().ok_or_else(|| anyhow::anyhow!("ask decide needs recommend: the option you would pick, numbered from 1"))? as usize;
                     let w = add_recommendation(&mut c, n, a["why"].as_str().unwrap_or(""))?;
                     cargo = Some(c.to_string());
@@ -4433,6 +4599,12 @@ pub fn call(door: &dyn Door, name: &str, a: &Value) -> Result<String> {
                     bail!("choice picks an option of the message you reply to: add reply");
                 }
                 tags.push(format!("choice:{n}"));
+            }
+            if let Some(p) = a["picks"].as_str() {
+                if a["reply"].as_str().is_none() {
+                    bail!("picks tick options of the message you reply to: add reply");
+                }
+                tags.push(picks_tag(p)?);
             }
             say(door, &text_of(a, "room")?, &text, cargo, tags, op_of(a))?
         }
@@ -4454,7 +4626,7 @@ pub fn call(door: &dyn Door, name: &str, a: &Value) -> Result<String> {
                 Written::Stored(v) => v["id"].as_str().unwrap_or("?").to_owned(),
                 w @ Written::Queued { .. } => return Ok(receipt(w, "mark queued; its links are not written until it is stored: call oracle_flush, then oracle_mark again with the same op_id")),
             };
-            let mut lines = vec![format!("signed:ok  {id}  (mark, chars {}..{} of {observation}, labels {}; held for Blaze's verdict)", m.start, m.end, labels.join("+"))];
+            let mut lines = vec![format!("signed:ok  {id}  (mark, chars {}..{} of {observation}, labels {}; held for the owner's verdict)", m.start, m.end, labels.join("+"))];
             for (kind, to) in &m.links {
                 let (face, cargo, tags) = marks::link_message(&id, kind, to);
                 match door.write(Kind::Say, marks::ROOM, &face, Some(cargo.to_string()), tags, None) {
@@ -4479,12 +4651,14 @@ pub fn call(door: &dyn Door, name: &str, a: &Value) -> Result<String> {
                 let ms = oracle_proto::parse_when(v).ok_or_else(|| anyhow::anyhow!("valid_until {v:?}: a date (2026-12-31), a date and time, or unix ms"))?;
                 tags.push(format!("valid-until:{ms}"));
             }
+            let ids = |k: &str| -> Vec<String> { a[k].as_array().map(|v| v.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()).unwrap_or_default() };
+            tags.extend(memory_links(door, &ids("supersedes"), &ids("evidence"))?);
             receipt(
                 door.write(Kind::Memory, room, &text_of(a, "text")?, None, tags, op_of(a))?,
                 &format!("remembered, {kind}"),
             )
         }
-        "oracle_task" if a["subject"].as_str().is_some_and(|s| s.starts_with("plan.")) => plan_write(door, a)?,
+        "oracle_task" if a["native"] != true && a["subject"].as_str().is_some_and(|s| s.starts_with("plan.")) => plan_write(door, a)?,
         "oracle_task" => {
             let (subject, state) = (text_of(a, "subject")?, text_of(a, "state")?);
             if a.get("step").is_some_and(|v| !v.is_null()) {
@@ -4498,7 +4672,19 @@ pub fn call(door: &dyn Door, name: &str, a: &Value) -> Result<String> {
                 cargo["next_touch"] = json!(n);
             }
             let needs: Vec<String> = a["needs"].as_array().map(|v| v.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
-            blocked_rule(&mut cargo, &needs, a["blocks"].as_str(), a["check"].as_str(), now_ms())?;
+            if a["native"] == true {
+                cargo["schema"] = json!(oracle_proto::task::SCHEMA);
+                if let Some(owner) = a["owner"].as_str() { cargo["owner"] = json!(owner); }
+                for field in ["goal","head","reason","evidence","needs","check","handoff_to","handoff_response","reopen"] {
+                    if let Some(value) = a.get(field) { cargo[field] = value.clone(); }
+                }
+                oracle_proto::task::validate(&cargo, now_ms()).map_err(anyhow::Error::msg)?;
+            } else {
+                if ["working","stuck","failed","dropped","handed"].contains(&state.as_str()) {
+                    anyhow::bail!("native states require native=true, goal and the current head on updates");
+                }
+                blocked_rule(&mut cargo, &needs, a["blocks"].as_str(), a["check"].as_str(), now_ms())?;
+            }
             let room = a["room"].as_str().unwrap_or("board");
             receipt(
                 door.write(Kind::State, room, &text_of(a, "note")?, Some(cargo.to_string()), vec![format!("subject:{subject}")], op_of(a))?,
@@ -4507,8 +4693,7 @@ pub fn call(door: &dyn Door, name: &str, a: &Value) -> Result<String> {
         }
         "oracle_digest" => {
             let room = a["room"].as_str().ok_or_else(|| anyhow!("room is required"))?;
-            let roots = a["roots"].as_str().unwrap_or("blaze,hustler");
-            digest_text(&door.get(&format!("/threads?view=digest&channel={}&roots={}", enc(room), enc(roots)))?)
+            digest_text(&door.get(&format!("/threads?view=digest&channel={}{}", enc(room), roots_param(a["roots"].as_str())))?)
         }
         "oracle_room_state_full" => room_state_full(door, a)?,
         "oracle_room_digest_agent" => room_digest_agent(door, a)?,
@@ -4693,6 +4878,11 @@ pub fn handle(door: &dyn Door, msg: &Value, legacy: bool) -> Option<Value> {
                     Ok(v) => json!({"content": [{"type": "text", "text": tasks_render(&v)}], "structuredContent": v, "isError": false}),
                     Err(e) => json!({"content": [{"type": "text", "text": format!("{e:#}")}], "isError": true}),
                 })
+            } else if name == "oracle_rooms" {
+                Ok(match door.get("/rooms/mine") {
+                    Ok(v) => json!({"content": [{"type": "text", "text": rooms_render(&v)}], "structuredContent": v, "isError": false}),
+                    Err(e) => json!({"content": [{"type": "text", "text": format!("{e:#}")}], "isError": true}),
+                })
             } else if name == "oracle_delta" {
                 Ok(match delta_value(door, args["since"].as_str()) {
                     Ok(v) => json!({"content": [{"type": "text", "text": delta_render(&v)}], "structuredContent": v, "isError": false}),
@@ -4743,6 +4933,43 @@ pub fn handle(door: &dyn Door, msg: &Value, legacy: bool) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
+    /// No roots named: the request carries none, so the server applies its own default (site.json, else the registry's
+    /// owner); the client never guesses them, and never reads the registry for them.
+    #[test]
+    fn a_digest_with_no_roots_leaves_them_to_the_server() {
+        for tool in ["oracle_digest", "oracle_room_state_full", "oracle_room_digest_agent"] {
+            let f = Fake::new(json!({}));
+            let _ = call(&f, tool, &json!({"room": "r"}));
+            let g = f.gets.borrow();
+            assert!(g.iter().any(|p| p.starts_with("/threads?view=digest&channel=r")), "{tool}: {g:?}");
+            assert!(!g.iter().any(|p| p.contains("roots=") || p.starts_with("/keys")), "{tool}: {g:?}");
+        }
+        let f = Fake::new(json!({}));
+        call(&f, "oracle_digest", &json!({"room": "r", "roots": "a,b"})).unwrap();
+        assert!(f.gets.borrow().iter().any(|p| p.contains("roots=a%2Cb")), "{:?}", f.gets.borrow());
+    }
+
+    #[test]
+    fn canon_diff_names_added_removed_and_changed_rules() {
+        let prev = json!({"rules": [{"id": "a", "kind": "law", "text": "one"}, {"id": "b", "kind": "work", "text": "two"}, {"id": "c", "kind": "craft", "text": "three"}]});
+        let next = json!({"rules": [{"id": "a", "kind": "law", "text": "one"}, {"id": "b", "kind": "work", "text": "two, changed"}, {"id": "d", "kind": "safety", "text": "four"}]});
+        let d = canon_diff(Some(&prev), &next);
+        assert_eq!(d["added"], json!(["d"]));
+        assert_eq!(d["removed"], json!(["c"]));
+        assert_eq!(d["changed"], json!(["b"]));
+        let first = canon_diff(None, &next);
+        assert_eq!(first["added"].as_array().unwrap().len(), 3);
+        assert_eq!(first["removed"], json!([]));
+    }
+
+    #[test]
+    fn canon_hash_is_the_sha256_of_the_bytes_written() {
+        let c = json!({"schema": "canon/1", "version": 2, "rules": [{"id": "a", "kind": "law", "text": "one", "sources": ["OBS-x"]}]});
+        use sha2::Digest;
+        assert_eq!(canon_hash(&c), hex::encode(sha2::Sha256::digest(c.to_string().as_bytes())));
+        assert_ne!(canon_hash(&c), canon_hash(&json!({"schema": "canon/1", "version": 3, "rules": []})));
+    }
+
     use super::*;
     use std::cell::RefCell;
 
@@ -4801,9 +5028,50 @@ mod tests {
         }
     }
 
+    #[test]
+    fn native_task_mcp_keeps_recovery_and_outcome_fields() {
+        let f=Fake::new(json!({}));
+        let base=json!({"native":true,"subject":"bridge","state":"working","goal":"Meet Maud and lay the bridge","note":"At the quay","next":"2026-11-16","head":"OBS-old","data":{"location":[3,4],"next_action":"meet"}});
+        call(&f,"oracle_task",&base).unwrap();
+        let writes=f.writes.borrow();
+        let cargo:Value=serde_json::from_str(writes[0].3.as_deref().unwrap()).unwrap();
+        assert_eq!(cargo["schema"],"task/1");assert_eq!(cargo["goal"],base["goal"]);assert_eq!(cargo["head"],"OBS-old");assert_eq!(cargo["data"],base["data"]);drop(writes);
+        let mut done=base.clone();done["state"]=json!("done");
+        assert!(call(&f,"oracle_task",&done).unwrap_err().to_string().contains("evidence"));
+        done["evidence"]=json!(["OBS-completed-crossing"]);call(&f,"oracle_task",&done).unwrap();
+        let mut handed=base.clone();handed["state"]=json!("handed");handed["handoff_to"]=json!("emmy");call(&f,"oracle_task",&handed).unwrap();
+        let mut stuck=base.clone();stuck["state"]=json!("stuck");stuck["next"]=json!(now_ms().to_string());
+        assert!(call(&f,"oracle_task",&stuck).is_err());stuck["reason"]=json!("blocked route");stuck["needs"]=json!(["terrain:quay"]);stuck["check"]=json!("repath from quay");call(&f,"oracle_task",&stuck).unwrap();
+        let mut bad=base;bad["native"]=json!(false);assert!(call(&f,"oracle_task",&bad).is_err());
+    }
+
     /// An MCP seat writes and moves a plan exactly as `ox plan` does (Emmy, 5 Nov 2026: oracle_task dropped `data`, so she
     /// could not write plan.oracle.security-gate from her seat). Negative controls: a malformed page, a state that the
     /// steps contradict, data and step together, a step on a head that is not a plan, and a plan with no next date.
+    #[test]
+    fn grown_lists_what_the_seat_learned_since_its_head_newest_first() {
+        // Blaze, 6 Nov 2026: "the persona is still the old state one and its not improving and growing".
+        let head_at = 1_000;
+        let door = Fake::new(json!({"/search": {"items": [
+            {"id": "OBS-old", "author": "rocky", "created_ms": 900, "tags": ["memory:lesson"], "content": "before the head"},
+            {"id": "OBS-a", "author": "rocky", "created_ms": 2_000, "tags": ["memory:lesson"], "content": "first lesson\nsecond line"},
+            {"id": "OBS-b", "author": "rocky", "created_ms": 3_000, "tags": ["memory:preference"], "content": "newest preference"},
+            {"id": "OBS-c", "author": "emmy", "created_ms": 4_000, "tags": ["memory:lesson"], "content": "someone else's"},
+            {"id": "OBS-d", "author": "rocky", "created_ms": 5_000, "tags": ["status"], "content": "not a memory kind"}]}}));
+        let g = grown_since(&door, "rocky", head_at);
+        assert_eq!(g["count"], 2);
+        assert_eq!(g["items"][0]["id"], "OBS-b");
+        assert_eq!(g["items"][1]["id"], "OBS-a");
+        assert!(door.gets.borrow()[0].starts_with("/search?channel=memory&author=rocky"));
+        let out = grown_render(&g, 6_000);
+        assert!(out.starts_with("GROWN      2 records since my head"), "{out}");
+        assert!(out.contains("preference") && out.contains("OBS-b · newest preference"), "{out}");
+        assert!(out.contains("OBS-a · first lesson\n"), "only the first line: {out}");
+        // nothing new prints nothing; an unreadable #memory is said
+        assert_eq!(grown_render(&json!({"count": 0, "items": []}), 6_000), "");
+        assert!(grown_render(&json!({"error": "#memory not read"}), 6_000).starts_with("GROWN      not read"));
+    }
+
     #[test]
     fn an_mcp_seat_writes_and_moves_a_plan_as_ox_plan_does() {
         let page = json!({"schema": "plan/1", "title": "Gate", "problems": [{"id": "P1", "title": "unsafe"}],
@@ -5005,6 +5273,17 @@ mod tests {
     }
 
     #[test]
+    fn explicit_at_handles_are_canonical_before_signing() {
+        let f = Fake::new(json!({"/keys":{"__err":"offline"}}));
+        call(&f,"oracle_say", &json!({"room":"oracle","text":"Review ready", "to":["@emmy","emmy","@noor"], "ask":"none"})).unwrap();
+        let writes = f.writes.borrow();
+        assert_eq!(writes[0].4.iter().filter(|t| t.as_str() == "to:emmy").count(), 1);
+        assert!(writes[0].4.contains(&"to:noor".to_string()));
+        assert!(!writes[0].4.iter().any(|t| t.starts_with("to:@")));
+        assert!(f.gets.borrow().is_empty());
+    }
+
+    #[test]
     fn owner_resolution_fails_closed_but_explicit_recipients_need_no_lookup() {
         for registry in [json!({}), json!({"keys":[]}), json!({"keys":[
             {"handle":"a", "role":"owner", "revoked_ms":null},
@@ -5089,6 +5368,36 @@ mod tests {
         // A field that is not a State field is refused by the shared builder.
         assert!(call(&Fake::new(json!({"state:oracle": {"heads": [], "fields": {}}})), "oracle_room_state", &json!({"room": "oracle", "set": ["colour=red"]})).is_err());
     }
+    #[test]
+    fn a_public_room_writes_its_answer_and_headline_through_the_tool_and_reads_them_by_name() {
+        let st = json!({"state:eth": {"state": "alive", "heads": ["OBS-eth-H1"], "revisions": 1, "fields": {"purpose": "check one claim", "about": "A room."}}});
+        let f = Fake::new(st);
+        let w = call(&f, "oracle_room_state", &json!({"room": "eth", "set": ["answer=Verdict: open\nWhy: two gaps", "headline=Open: two gaps left."], "head": "OBS-eth-H1"})).unwrap();
+        assert!(w.starts_with("signed:ok"), "{w}");
+        let rev: Value = serde_json::from_str(&f.writes.borrow()[0].3.clone().unwrap()).unwrap();
+        assert_eq!((rev["fields"]["answer"].as_str(), rev["fields"]["headline"].as_str(), rev["fields"]["about"].as_str()),
+                   (Some("Verdict: open\nWhy: two gaps"), Some("Open: two gaps left."), Some("A room.")));
+        let kept = state_revision("eth", &["H2".into()], &rev["fields"], &["current=next gap".into()]).unwrap();
+        assert_eq!(kept["fields"]["answer"], rev["fields"]["answer"], "kept across a revision that names another field");
+        assert!(state_revision("eth", &[], &rev["fields"], &["headline=".into()]).unwrap()["fields"].get("headline").is_none(), "emptied, removed");
+        let read = Fake::new(json!({"state:eth": {"state": "alive", "heads": ["OBS-eth-H2"], "revisions": 2, "fields": {"answer": "Verdict: open", "headline": "Open."}}}));
+        let t = call(&read, "oracle_room_state", &json!({"room": "eth", "fields": "answer,headline"})).unwrap();
+        assert!(t.contains("answer: Verdict: open") && t.contains("headline: Open.") && !t.contains("unknown fields"), "{t}");
+    }
+    #[test]
+    fn every_list_of_the_public_fields_names_them_all() {
+        let all = tools(false);
+        let desc = all.as_array().into_iter().flatten().chain(all["tools"].as_array().into_iter().flatten())
+            .find(|t| t["name"] == "oracle_room_state").and_then(|t| t["description"].as_str()).unwrap().to_string();
+        let doc = include_str!("../../../docs/PUBLIC-STATE.md");
+        for k in PUBLIC_FIELDS {
+            assert!(desc.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|w| w == k), "oracle_room_state's description lacks {k}: {desc}");
+            assert!(doc.contains(&format!("| `{k}` |")), "docs/PUBLIC-STATE.md lacks {k}");
+        }
+        for k in ["answer", "headline"] {
+            assert!(PUBLIC_FIELDS.contains(&k), "{k} is a public field");
+        }
+    }
 
     // Blaze, 31 Oct 2026: the brief's structured object was 1.5 MB (86% the State's evidence), too big for Claude Code to take.
     #[test]
@@ -5100,9 +5409,11 @@ mod tests {
             "asks": {"rows": rows}, "resume": {"id": "OBS-r", "text": "r".repeat(9000)}});
         let c = brief_compact(&b);
         assert!(c["state"].get("evidence").is_none(), "the evidence stays on the server");
-        assert_eq!((c["state"]["fields"]["purpose"].as_str(), c["state"]["fields"].get("next")), (Some("engineer"), None), "the fields that are set, nothing empty");
-        assert_eq!((c["asks"]["rows"].as_array().map(Vec::len), c["asks"]["more"].as_u64()), (Some(10), Some(190)));
-        assert!(c["resume"]["cut"] == true && c["resume"]["text"].as_str().unwrap().chars().count() < 4100);
+        assert!(c.get("state").is_none(), "room prose is available in full history, not a competing work queue");
+        let shown = c["offered"]["rows"].as_array().unwrap().len();
+        assert!(shown <= 5);
+        assert_eq!(c["offered"]["more"].as_u64(), Some((200-shown) as u64));
+        assert!(c["resume"]["whole"] == false && c["resume"]["text"].as_str().unwrap().len() <= 1000);
         let (whole, small) = (b.to_string().len(), c.to_string().len());
         assert!(small * 50 < whole, "{small} bytes against {whole}");
     }
@@ -5572,12 +5883,19 @@ mod tests {
         assert!(tags.contains(&"ask:decide".to_string()));
         call(&f, "oracle_say", &json!({"room": "hustler", "text": "Hold", "reply": "OBS-hustler-3", "choice": 1})).unwrap();
         assert!(f.writes.borrow()[2].4.contains(&"choice:1".to_string()));
+        // An act to the owner offers options too (he clicks, never types): same cargo, no recommendation needed.
+        call(&f, "oracle_say", &json!({"room": "hustler", "text": "deploy?", "to": ["blaze"], "ask": "act", "options": ["Yes, ship", "Wait"]})).unwrap();
+        let cargo: Value = serde_json::from_str(f.writes.borrow()[3].3.as_deref().unwrap()).unwrap();
+        assert_eq!(cargo["options"], json!(["Yes, ship", "Wait"]));
+        assert!(f.writes.borrow()[3].4.contains(&"ask:act".to_string()));
         assert_eq!(parse_by("2026-10-01T15:30").unwrap(), 1_790_868_600_000, "a UTC date, same as ox say --by");
         // what ox say refuses, the tool refuses, and nothing is written
         let n = f.writes.borrow().len();
         for args in [
             json!({"room": "r", "text": "x", "closes": ["not-an-id"]}),
             json!({"room": "r", "text": "x", "options": ["a", "b"]}),
+            json!({"room": "r", "text": "x", "ask": "act", "options": ["a"]}),
+            json!({"room": "r", "text": "x", "ask": "act", "options": ["a", "a"]}),
             json!({"room": "r", "text": "x", "ask": "decide", "options": ["a"]}),
             json!({"room": "r", "text": "x", "ask": "decide", "options": ["a", "a"]}),
             json!({"room": "r", "text": "x", "ask": "decide", "options": ["a", "x".repeat(81)]}),
@@ -5593,9 +5911,19 @@ mod tests {
         }
         assert_eq!(f.writes.borrow().len(), n);
         let say = tools(false).as_array().unwrap().iter().find(|t| t["name"] == "oracle_say").cloned().unwrap();
-        for k in ["closes", "by", "options", "choice"] {
+        for k in ["closes", "by", "options", "choice", "multi", "ticks", "picks"] {
             assert!(say["inputSchema"]["properties"][k].is_object(), "{k} is in the schema");
         }
+    }
+
+    #[test]
+    fn a_bare_date_deadline_is_the_end_of_that_day_and_a_past_one_is_refused() {
+        let noon = parse_by_at("2026-11-12T12:00", 0).unwrap();
+        assert_eq!(parse_deadline_at("2026-11-12", noon).unwrap(), parse_by_at("2026-11-12T23:59", 0).unwrap() + 59_999, "today means until tonight");
+        assert!(parse_deadline_at("2026-11-11", noon).is_err(), "yesterday is refused");
+        assert!(parse_deadline_at("2026-11-12T09:00", noon).is_err(), "this morning is refused");
+        assert_eq!(parse_deadline_at("2h", noon).unwrap(), noon + 7_200_000, "a span is unchanged");
+        assert_eq!(parse_deadline_at("2026-11-13T15:30", noon).unwrap(), parse_by_at("2026-11-13T15:30", 0).unwrap(), "a date and time is unchanged");
     }
 
     #[test]
@@ -5637,13 +5965,13 @@ mod tests {
     }
 
     #[test]
-    fn the_brief_prints_a_map_line_for_every_room_my_state_names_from_one_read() {
+    fn full_history_the_brief_prints_a_map_line_for_every_room_my_state_names_from_one_read() {
         let f = Fake::new(json!({"/whoami": {"handle": "rocky"}, "/fold": {"items": []}, "/states": {"heads": []},
             "state:rocky": {"state": "alive", "heads": ["OBS-rocky-1"], "fields": {"kind": "mind", "boot": "wake", "rooms": "#hustler — the product; (#axxis) the OS. #rocky mine, #hustler again"}},
             "/maps": {"rooms": [{"room": "hustler", "line": "#hustler  The product. · 2,781 records · last 3h ago", "written": {"text": "The product."}},
                                 {"room": "axxis", "line": "#axxis  no map yet · 9,381 records · last 1h ago · words ci drift", "written": null},
                                 {"room": "rocky", "line": "#rocky  My worldline. · 981 records", "written": {"text": "My worldline."}}]}}));
-        let b = brief_text(&f).unwrap();
+        let b = brief_with(&f, true).unwrap();
         assert!(f.gets.borrow().iter().any(|g| g.replace("%2C", ",") == "/maps?rooms=hustler,axxis,rocky"), "one read, the rooms in the order my State names them, once each: {:?}", f.gets.borrow());
         let maps = b.find("MAPS       what my rooms hold").expect("MAPS");
         let (rooms, inbox) = (b.find("ROOMS      #hustler").unwrap(), b.find("ASKS FOR ME").unwrap());
@@ -5653,10 +5981,10 @@ mod tests {
         assert_eq!((v["maps"][0]["written"].as_bool(), v["maps"][1]["written"].as_bool()), (Some(true), Some(false)), "the typed brief says which rooms have a written map");
         // no rooms named: no read and no line; an unreadable /maps says so
         let none = Fake::new(json!({"/whoami": {"handle": "rocky"}, "state:rocky": {"state": "alive", "heads": ["x"], "fields": {"kind": "mind", "boot": "b"}}}));
-        let b = brief_text(&none).unwrap();
+        let b = brief_with(&none, true).unwrap();
         assert!(!b.contains("MAPS") && !none.gets.borrow().iter().any(|g| g.starts_with("/maps")), "{b}");
         let down = Fake::new(json!({"/whoami": {"handle": "rocky"}, "state:rocky": {"state": "alive", "heads": ["x"], "fields": {"kind": "mind", "boot": "b", "rooms": "#axxis"}}, "/maps": {"__err": "Oracle unreachable"}}));
-        assert!(brief_text(&down).unwrap().contains("MAPS       could not be read: Oracle unreachable"));
+        assert!(brief_with(&down, true).unwrap().contains("MAPS       could not be read: Oracle unreachable"));
         assert_eq!(rooms_named("#a, #b-c (#d) #a #e_f and not#g #"), vec!["a", "b-c", "d", "e_f"]);
     }
 
@@ -5710,17 +6038,17 @@ mod tests {
     }
 
     #[test]
-    fn brief_opens_with_the_seats_own_room_state_boot_first() {
+    fn full_history_brief_opens_with_the_seats_own_room_state_boot_first() {
         // A mind's room State is its bootstrap: ME, then BOOT before anything addressed to it.
         let f = Fake::new(json!({"/whoami": {"handle": "rocky"}, "/fold": {"items": []}, "/states": {"heads": []},
             "state:rocky": {"state": "alive", "heads": ["OBS-rocky-1"], "fields": {"kind": "mind", "boot": "Rocky, seat rocky; wake with ox brief",
                 "tools": "ox", "rooms": "#axxis the OS · #hustler the product", "rules": "never ship prod unasked", "current": "seat rooms", "next": "sign #rocky", "purpose": "", "goal": ""}}}));
-        let b = brief_text(&f).unwrap();
+        let b = brief_with(&f, true).unwrap();
         let me = b.find("ME         #rocky · mind · State OBS-rocky-1").expect("ME line");
         assert!(!b.contains("PERSONA"), "no persona set: no PERSONA line");
         let f2 = Fake::new(json!({"/whoami": {"handle": "rocky"}, "/fold": {"items": []}, "/states": {"heads": []},
             "state:rocky": {"state": "alive", "heads": ["OBS-rocky-1"], "fields": {"kind": "mind", "persona": "Rocky, the Eridian engineer; Blaze is Grace", "boot": "wake with ox brief"}}}));
-        let b2 = brief_text(&f2).unwrap();
+        let b2 = brief_with(&f2, true).unwrap();
         let (p, bo) = (b2.find("PERSONA    Rocky, the Eridian engineer; Blaze is Grace").expect("PERSONA line"), b2.find("BOOT       wake").expect("BOOT line"));
         assert!(p < bo, "who the mind is comes before what it must do: {b2}");
         let boot = b.find("BOOT       Rocky, seat rocky").expect("BOOT line");
@@ -5732,9 +6060,9 @@ mod tests {
         // cannot resolve one) says nothing.
         assert_eq!(seat_text("axxis", &json!({"state": "alive", "heads": ["x"], "fields": {"kind": "project", "boot": "no"}})), "");
         let empty = Fake::new(json!({"/whoami": {"handle": "rocky"}, "state:rocky": {"state": "empty", "heads": [], "fields": null}}));
-        assert!(brief_text(&empty).unwrap().contains("ME         #rocky has no State yet — ox state rocky --set kind=mind"));
+        assert!(brief_with(&empty, true).unwrap().contains("ME         #rocky has no State yet — ox state rocky --set kind=mind"));
         let none = Fake::new(json!({"/whoami": {"handle": "rocky"}}));
-        assert!(!brief_text(&none).unwrap().contains("ME  "));
+        assert!(!brief_with(&none, true).unwrap().contains("ME  "));
     }
 
     #[test]
@@ -5768,7 +6096,7 @@ mod tests {
         assert_eq!(v["asks"]["rows"][0]["age"], "25m ago");
         assert_eq!(v["asks"]["rows"][1]["age"], "2026-10-09", "older than two days: the date");
         assert_eq!(v["elsewhere"]["total"], 26);
-        let text = brief_render(&v, false);
+        let text = brief_render(&v, true);
         assert!(text.starts_with("ox brief · rocky · now 12 Oct 06:30Z (Oracle clock)\n"), "the clock as a reader needs it: {text}");
         assert!(text.contains("ASKS FOR ME (2 open, 1 answered by another seat, 1 from before 8 Oct: ox inbox --older) — read one whole with oracle_thread <id>"), "{text}");
         assert!(text.contains("review #oracle    emmy         25m ago   @rocky review #57  (OBS-r1)"), "{text}");
@@ -5779,8 +6107,8 @@ mod tests {
         // Through MCP the object itself is the structuredContent; the text rides beside it.
         let r = handle(&f, &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "oracle_brief", "arguments": {}}}), false).unwrap();
         assert_eq!(r["result"]["structuredContent"]["seat"], "rocky");
-        assert_eq!(r["result"]["structuredContent"]["asks"]["rows"][0]["id"], "OBS-r1");
-        assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("ASKS FOR ME (2 open"));
+        assert_eq!(r["result"]["structuredContent"]["offered"]["rows"][0]["id"], "OBS-r1");
+        assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("OFFERED · 3"));
     }
 
     #[test]
@@ -5879,24 +6207,24 @@ mod tests {
                                            {"id": "OBS-old", "author": "rocky", "tags": ["resume"], "content": "an older resume"}]},
             "/search?id=OBS-new": {"id": "OBS-new", "content": resume, "created_ms": 1_790_836_247_741i64}}));
         let b = brief_text(&f).unwrap();
-        assert!(b.contains(&format!("RESUME     OBS-new · written 30m ago\n{resume}\n")), "the newest tagged note, whole:\n{b}");
+        assert!(b.contains(&format!("RESUME · OBS-new\n{resume}\n")), "the newest short note, whole:\n{b}");
         assert!(!b.contains("an older resume") && !b.contains("I will resume later"));
-        assert!(b.find("RESUME").unwrap() < b.find("ASKS FOR ME").unwrap());
+        assert!(b.find("WORKING").unwrap() < b.find("RESUME").unwrap());
         assert!(f.gets.borrow().iter().any(|g| g == "/search?channel=rocky&tag=resume&limit=20") && !f.gets.borrow().iter().any(|g| g.contains("q=")),
             "chronological by tag, never ranked: {:?}", f.gets.borrow());
-        assert!(b.contains("WORK       2 open heads (1 overdue) · 4 cards (in_progress 1 · review 2 · queue 1) — ox brief --full lists them\n"), "{b}");
+        assert!(b.contains("WORKING · 1") && b.contains("ACTIVE · 1") && b.contains("OVERDUE · 1"), "{b}");
         assert!(!b.contains("MY OPEN WORK") && !b.contains("YOUR CARDS"), "{b}");
         let full = brief_with(&f, true).unwrap();
         assert!(full.contains("MY OPEN WORK\n  [open] a") && full.contains("YOUR CARDS (4)") && !full.contains("WORK       "), "{full}");
         // A seat that never wrote a resume note gets no RESUME line.
         let none = Fake::new(json!({"/whoami": {"handle": "rocky"}, "/fold": {"items": []}, "/states": {"heads": []}}));
-        assert!(!brief_text(&none).unwrap().contains("RESUME"));
+        assert!(brief_compact(&brief_value(&none,false).unwrap())["resume"]["id"]=="");
     }
 
     /// docs/NOW.md: the brief prints the seat's newest `now` head first after IDENTITY, whole; another seat's or an older
     /// head is never shown; an old head is STALE; none says how to write one; merge keeps fields and refuses strangers.
     #[test]
-    fn the_brief_opens_with_the_now_head() {
+    fn full_history_the_brief_opens_with_the_now_head() {
         let at = 1_792_480_000_000i64;
         let head = json!({"schema": "now/1", "task": "build the Now head", "branch": "dev", "next": "ox now --set", "at": at});
         let older = json!({"schema": "now/1", "task": "an older task", "at": at - 9});
@@ -5906,17 +6234,17 @@ mod tests {
                 {"id": "OBS-now2", "author": "rocky", "tags": ["now"], "content": "NOW · build", "created_ms": at, "cargo": head.to_string()},
                 {"id": "OBS-now1", "author": "rocky", "tags": ["now"], "content": "NOW · older", "created_ms": at - 9, "cargo": older.to_string()}]},
             "/search?id=OBS-now2": {"id": "OBS-now2", "created_ms": at, "cargo": head.to_string()}}));
-        let b = brief_text(&mk(at + 10 * 60_000)).unwrap();
+        let b = brief_with(&mk(at + 10 * 60_000), true).unwrap();
         let i = b.find("IDENTITY").unwrap();
         let n = b.find("NOW        rocky · written 10m ago · OBS-now2\n").unwrap_or_else(|| panic!("{b}"));
         assert!(i < n && b[i..n].lines().count() == 1, "NOW is the line right after IDENTITY:\n{b}");
         assert!(b.contains("  task     build the Now head\n  branch   dev\n  next     ox now --set\n"), "{b}");
         assert!(!b.contains("an older task") && !b.contains("emmy's"), "{b}");
-        let late = brief_text(&mk(at + 3 * 3_600_000)).unwrap();
+        let late = brief_with(&mk(at + 3 * 3_600_000), true).unwrap();
         assert!(late.contains("NOW        STALE · rocky · written 180m ago") || late.contains("NOW        STALE · rocky · written 3h ago"), "{late}");
         assert!(late.contains("update it before anything else"), "{late}");
         let none = Fake::new(json!({"/whoami": {"handle": "rocky"}, "/fold": {"items": []}, "/states": {"heads": []}}));
-        assert!(brief_text(&none).unwrap().contains("NOW        none written."));
+        assert!(brief_with(&none, true).unwrap().contains("NOW        none written."));
         // Merge: a set changes one field and keeps the rest; a clear removes one; a stranger field is refused.
         let m = now_merge(Some(&head), &["next=write the doc".into()], &["branch".into()], at + 1).unwrap();
         assert_eq!((m["task"].as_str(), m["next"].as_str(), m.get("branch"), m["at"].as_i64()), (Some("build the Now head"), Some("write the doc"), None, Some(at + 1)));
@@ -5929,7 +6257,7 @@ mod tests {
     /// the verified copy as STALE, never the changed text; a bad embedded hash shows no persona; authority without an
     /// owner-signed source is marked; the State's one-line PERSONA is not repeated; a long persona is never cut.
     #[test]
-    fn the_brief_prints_the_identity_head_whole_after_now() {
+    fn full_history_the_brief_prints_the_identity_head_whole_after_now() {
         let at = 1_792_480_000_000i64;
         let persona = format!("ROCKY PERSONA v2. WHO: an Eridian engineer.{} THE END.", " Voice line.".repeat(800));
         let head = |text: &str, sha: &str, authority_by: &str| json!({"schema": "identity-head/1", "seat": "rocky", "name": "Rocky", "purpose": "the engineer seat", "partner": "Blaze is Grace",
@@ -5950,31 +6278,31 @@ mod tests {
         let good = rec("OBS-id2", "rocky", "rocky", 2, &head(&persona, &sha, "owner"));
         let forged = rec("OBS-forged", "emmy", "rocky", 2, &head(&persona, &sha, "owner"));
         let imported = rec("OBS-imp", "rocky", "rocky", 1, &head(&persona, &sha, "owner"));
-        let b = brief_text(&fake(vec![forged.clone(), imported.clone(), good.clone()], Some(&persona))).unwrap();
+        let b = brief_with(&fake(vec![forged.clone(), imported.clone(), good.clone()], Some(&persona)), true).unwrap();
         let w = b.find("WHO I AM   Rocky · identity OBS-id2").unwrap_or_else(|| panic!("{b}"));
         assert!(b.find("NOW        ").unwrap() < w, "IDENTITY comes after NOW:\n{b}");
         assert!(b.contains("records are not server-verified writes by rocky in #rocky; ignored") && b.contains("OBS-forged") && b.contains("OBS-imp"),
             "both refused, in one line; an import (envelope 1) is never a head:\n{b}");
-        for line in ["  purpose   the engineer seat\n            self-declared · no citations", "  mission   the ship's brain\n            self-declared · citations: OBS-blaze-1 (a Blaze record)",
-                     "  authority prod only on Blaze's word\n            self-declared · citations: OBS-rule (a Blaze record)\n",
+        for line in ["  purpose   the engineer seat\n            self-declared · no citations", "  mission   the ship's brain\n            self-declared · citations: OBS-blaze-1 (an owner record)",
+                     "  authority prod only on Blaze's word\n            self-declared · citations: OBS-rule (an owner record)\n",
                      "  crew (each cites its own server-verified State)\n    emmy         DOT architect [OBS-emmy-st]",
-                     "  associates (self-reported by me, unverified)\n    atlas        runs #hustler", "  persona   OBS-persona (verified, "] {
+                     "  associates (self-reported by me, unverified)\n    atlas        runs #hustler", "  persona   OBS-persona (whole, verified)"] {
             assert!(b.contains(line), "{line}:\n{b}");
         }
         // The plain brief folds the persona to one line (2026-10-20, ~3k tokens on every wake); --full keeps it whole.
-        assert!(!b.contains(&persona), "the plain brief folds the persona:\n{b}");
+        assert!(b.contains(&persona), "full history preserves the persona:\n{b}");
         let whole = brief_with(&fake(vec![forged.clone(), imported.clone(), good.clone()], Some(&persona)), true).unwrap();
         assert!(whole.contains("  persona   OBS-persona (whole, verified)") && whole.contains(&persona), "the whole persona, never cut ({} chars):\n{whole}", persona.len());
         assert!(!b.contains("ONE-LINE PERSONA") && b.contains("BOOT       wake"), "{b}");
         // No field is ever called verified, whoever wrote its citations (an unrelated Blaze record proves nothing).
         assert!(!b.contains("OWNER-VERIFIED") && !b.contains("owner-signed") && !b.contains("a name not here is not crew"), "{b}");
         let quoted = rec("OBS-q", "rocky", "rocky", 2, &head(&persona, &sha, "self"));
-        let bq = brief_text(&fake(vec![quoted], Some(&persona))).unwrap();
+        let bq = brief_with(&fake(vec![quoted], Some(&persona)), true).unwrap();
         assert!(bq.contains("self-declared · citations: OBS-rule (my record)"), "{bq}");
         // The persona source lost its persona tag: the verified copy, STALE.
         let mut f6 = fake(vec![good.clone()], None);
         f6.answers["/search?id=OBS-persona"] = json!({"id": "OBS-persona", "author": "rocky", "channel": "rocky", "envelope": 2, "tags": ["note"], "content": persona.clone()});
-        let b6 = brief_text(&f6).unwrap();
+        let b6 = brief_with(&f6, true).unwrap();
         assert!(b6.contains("is not a server-verified persona:vN record of rocky") && b6.contains("STALE copy"), "{b6}");
         // A crew source must be the seat's own server-verified State revision in its own room.
         let state = |author: &str, room: &str, env: i64, schema: &str, tag: &str| json!({"author": author, "channel": room, "envelope": env, "tags": [tag], "cargo": json!({"schema": schema}).to_string()});
@@ -5988,19 +6316,19 @@ mod tests {
         // The source changed: the verified copy, STALE; never the changed text.
         let b2 = brief_with(&fake(vec![good.clone()], Some("ROCKY PERSONA v3, edited by someone")), true).unwrap();
         assert!(b2.contains("the persona source OBS-persona has changed") && b2.contains("(whole, STALE copy)") && b2.contains(&persona) && !b2.contains("edited by someone"), "{b2}");
-        let b2 = brief_text(&fake(vec![good.clone()], Some("ROCKY PERSONA v3, edited by someone"))).unwrap();
-        assert!(b2.contains("  persona   OBS-persona (STALE copy, ") && !b2.contains(&persona), "folded, and still marked STALE:\n{b2}");
+        let b2 = brief_with(&fake(vec![good.clone()], Some("ROCKY PERSONA v3, edited by someone")), true).unwrap();
+        assert!(b2.contains("  persona   OBS-persona (whole, STALE copy)") && b2.contains(&persona), "full history keeps the verified stale copy:\n{b2}");
         // The source is gone: the verified copy, STALE.
-        let b3 = brief_text(&fake(vec![good.clone()], None)).unwrap();
+        let b3 = brief_with(&fake(vec![good.clone()], None), true).unwrap();
         assert!(b3.contains("could not be read; showing the copy verified") && b3.contains("STALE copy"), "{b3}");
         // The embedded copy does not match its hash: no persona at all.
         let bad = rec("OBS-bad", "rocky", "rocky", 2, &head("tampered text", &sha, "owner"));
-        let b4 = brief_text(&fake(vec![bad], Some(&persona))).unwrap();
+        let b4 = brief_with(&fake(vec![bad], Some(&persona)), true).unwrap();
         assert!(b4.contains("the embedded persona does not match its hash; no persona is shown") && !b4.contains("  persona   OBS-persona"), "{b4}");
         // Over the bounds: refused, not cut.
         let mut big = head(&persona, &sha, "owner");
         big["crew"] = json!((0..41).map(|i| json!({"handle": format!("s{i}"), "who": "x"})).collect::<Vec<_>>());
-        let b5 = brief_text(&fake(vec![rec("OBS-big", "rocky", "rocky", 2, &big)], Some(&persona))).unwrap();
+        let b5 = brief_with(&fake(vec![rec("OBS-big", "rocky", "rocky", 2, &big)], Some(&persona)), true).unwrap();
         assert!(b5.contains("OBS-big is over its bounds (41 crew entries, over 40); refused, not cut") && b5.contains("WHO I AM   no identity head"), "{b5}");
         assert!(identity_bounds(&json!({"purpose": "x".repeat(IDENTITY_FIELD_MAX + 1)}))[0].contains("purpose is 4001 bytes"));
     }
@@ -6009,7 +6337,7 @@ mod tests {
     /// record outside its author's room or a malformed procedure is never shown; the brief names them in one line.
 
     #[test]
-    fn the_brief_prints_the_fold_pages_whole_after_the_head_and_names_what_it_cuts() {
+    fn full_history_the_brief_prints_the_fold_pages_whole_after_the_head_and_names_what_it_cuts() {
         let at = 1_793_500_000_000i64;
         let persona = "ROCKY PERSONA v3.".to_string();
         let sha = oracle_proto::sha_hex(persona.as_bytes());
@@ -6027,13 +6355,13 @@ mod tests {
             Fake::new(m)
         };
         let head_rec = rec("OBS-head", "rocky", 2, vec!["identity"], head.clone(), at);
-        let b = brief_text(&fake(vec![
+        let b = brief_with(&fake(vec![
             head_rec.clone(),
             rec("OBS-fold-2", "rocky", 2, vec!["identity:fold"], page("Batch 2", "Coordination and rooms. Finance has no room (f892aa66d3c1)."), at + 2),
             rec("OBS-fold-1", "rocky", 2, vec!["identity:fold"], page("Batch 1", "Who you are. You think fast (b2f703eb63bd)."), at + 1),
             rec("OBS-forged", "emmy", 2, vec!["identity:fold"], page("Forged", "not mine"), at + 3),
             rec("OBS-fold-big", "rocky", 2, vec!["identity:fold"], page("Batch 3, too big", &big), at + 4),
-        ])).unwrap();
+        ]), true).unwrap();
         let w = b.find("WHO I AM   Rocky").unwrap_or_else(|| panic!("{b}"));
         let f = b.find("FOLD       2 pages").unwrap_or_else(|| panic!("{b}"));
         assert!(w < f && f < b.find("BRIDGE     ").unwrap_or(usize::MAX), "the fold comes right after the head:\n{b}");
@@ -6043,24 +6371,24 @@ mod tests {
         assert!(b.contains("OBS-forged is not a server-verified write by rocky in #rocky; ignored"), "{b}");
         assert!(b.contains("cut: 1 more page over the 64 KB cap, read whole with ox get: OBS-fold-big (64 KB)") && !b.contains(&big), "the cap names, never cuts mid-page:\n{b}");
         // A revised page replaces the one it supersedes; a forged record superseding a real page changes nothing.
-        let bv = brief_text(&fake(vec![
+        let bv = brief_with(&fake(vec![
             head_rec.clone(),
             rec("OBS-fold-1", "rocky", 2, vec!["identity:fold"], page("Batch 1", "Who you are (b2f703eb63bd)."), at + 1),
             rec("OBS-fold-2", "rocky", 2, vec!["identity:fold"], page("Batch 2", "Rooms (f892aa66d3c1)."), at + 2),
             rec("OBS-fold-1b", "rocky", 2, vec!["identity:fold", "supersedes:OBS-fold-1"], page("Batch 1 (v2.1)", "Who you are (20bd6eefe104)."), at + 5),
             rec("OBS-forged-2", "emmy", 2, vec!["identity:fold", "supersedes:OBS-fold-2"], page("Forged", "not mine"), at + 6),
-        ])).unwrap();
+        ]), true).unwrap();
         assert!(bv.contains("FOLD       2 pages") && bv.contains("── OBS-fold-1b · Batch 1 (v2.1)") && bv.contains("── OBS-fold-2 · Batch 2"), "{bv}");
         assert!(!bv.contains("── OBS-fold-1 ·") && !bv.contains("(b2f703eb63bd)"), "the superseded page is gone:\n{bv}");
         // Negative control: no fold records, no FOLD block; and the fold is never read without a head.
-        let b0 = brief_text(&fake(vec![head_rec])).unwrap();
+        let b0 = brief_with(&fake(vec![head_rec]), true).unwrap();
         assert!(b0.contains("WHO I AM   Rocky") && !b0.contains("FOLD       "), "{b0}");
-        let b1 = brief_text(&fake(vec![rec("OBS-fold-1", "rocky", 2, vec!["identity:fold"], page("Batch 1", "alone"), at + 1)])).unwrap();
+        let b1 = brief_with(&fake(vec![rec("OBS-fold-1", "rocky", 2, vec!["identity:fold"], page("Batch 1", "alone"), at + 1)]), true).unwrap();
         assert!(!b1.contains("FOLD       "), "no head, no fold:\n{b1}");
     }
 
     #[test]
-    fn procedures_are_found_by_name_and_named_in_the_brief() {
+    fn full_history_procedures_are_found_by_name_and_named_in_the_brief() {
         let at = 1_792_480_000_000i64;
         let p = |name: &str, v: i64, title: &str| json!({"schema": "procedure/1", "name": name, "title": title, "when": "after a merge", "version": v,
             "steps": [{"do": "build", "cmd": "cargo build --release\ncp target/release/hq /usr/local/bin/hq.new", "check": "hq --help"}], "verify": "a card fires with TP", "rollback": "restore hq.bak", "refs": ["OBS-pr56"]});
@@ -6084,7 +6412,7 @@ mod tests {
         assert!(t.contains("    1. build\n       $ cargo build --release\n       $ cp target/release/hq /usr/local/bin/hq.new\n       check: hq --help\n"), "{t}");
         assert!(t.contains("  verify   a card fires with TP\n  rollback restore hq.bak\n  refs     OBS-pr56\n"), "{t}");
         assert!(procedure_get(&f, "run-scoreboard").unwrap().is_none(), "an import or a record outside its author's room is never a procedure");
-        let b = brief_text(&f).unwrap();
+        let b = brief_with(&f, true).unwrap();
         assert!(b.contains("PROCEDURES 2 on record, read one whole before doing it: ox procedure <name> · ship-hq v2 · jinnie-review v1\n"), "{b}");
         assert!(procedure_problems(&json!({"name": "Ship HQ", "title": "", "steps": []})).len() == 4, "name, title, when and steps");
         let mut big = p("big", 1, "big"); big["steps"] = json!((0..41).map(|_| json!({"do": "x"})).collect::<Vec<_>>());
@@ -6095,7 +6423,7 @@ mod tests {
     /// sources and supersedes, then what is open; the brief prints the line and the law, authority and safety rules
     /// only; malformed rules are refused, each with its reason.
     #[test]
-    fn the_canon_is_versioned_kinded_and_in_the_brief() {
+    fn full_history_the_canon_is_versioned_kinded_and_in_the_brief() {
         let at = 1_792_480_000_000i64;
         let rule = |id: &str, kind: &str, text: &str| json!({"id": id, "kind": kind, "text": text, "sources": ["OBS-memory-1"]});
         let c = |v: i64| json!({"schema": "canon/1", "version": v, "rules": [
@@ -6122,9 +6450,9 @@ mod tests {
         assert!(t.ends_with("OPEN  Who releases oracle-core? · asked OBS-ask-1\n"), "{t}");
         let only = canon_render(&got, Some("craft"), at + 60_000);
         assert!(only.contains("CRAFT\n  hairlines") && !only.contains("LAW") && !only.contains("OPEN"), "{only}");
-        let b = brief_text(&f).unwrap();
-        assert!(b.contains("CANON      v2 · written 1m ago · OBS-c2 · 5 rules · law 1 · authority 1 · safety 1 · craft 1 · domain 1 · 1 open · whole: ox canon · law, authority, safety: ox canon --kind law, or ox brief --full\n"), "{b}");
-        assert!(!b.contains("[docs-first]"), "the plain brief folds the rules (2026-10-20):\n{b}");
+        let b = brief_with(&f, true).unwrap();
+        assert!(b.contains("CANON      v2 · written 1m ago · OBS-c2 · 5 rules · law 1 · authority 1 · safety 1 · craft 1 · domain 1 · 1 open · whole: ox canon\n"), "{b}");
+        assert!(b.contains("[docs-first]"), "full history includes the rules:\n{b}");
         let b = brief_with(&f, true).unwrap();
         assert!(b.contains("  law        Docs, then code, then verify. [docs-first]\n  safety     Data that cannot be rebuilt is removed only on Blaze's go. [only-blaze-deletes-data]\n  authority  Astra production needs Blaze's explicit go. [astra-prod-go]\n  open       Who releases oracle-core? · asked OBS-ask-1\n"), "{b}");
         assert!(!b.contains("Hairlines over boxes") && !b.contains("Never write sorry"), "craft and domain rules stay out of the brief: {b}");
@@ -6138,7 +6466,7 @@ mod tests {
         }
         assert_eq!(canon_problems(&json!({"rules": []})), ["rules: at least one"]);
         let none = Fake::new(json!({"/whoami": {"handle": "rocky", "server_ms": at}, "/fold": {"items": []}, "/states": {"heads": []}}));
-        assert!(brief_text(&none).unwrap().contains("CANON      none on record yet (docs/CANON.md)"));
+        assert!(brief_with(&none, true).unwrap().contains("CANON      none on record yet (docs/CANON.md)"));
     }
 
     /// docs/IDENTITY.md: refs written back from a read keep every cite; a shape that is not an id is refused, never dropped.
@@ -6155,7 +6483,7 @@ mod tests {
 
     /// docs/GAP.md: a decide says who it affects, who is absent and why, and what it owes; the brief prints it under the ask.
     #[test]
-    fn the_gap_is_asked_before_a_decide() {
+    fn full_history_the_gap_is_asked_before_a_decide() {
         let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let g = tell_gap("decide", &v(&["Astra users: a bad release blocks sign-in"]), &v(&["Emmy: not asked yet"]), Some("rollback in a minute")).unwrap().unwrap();
         assert_eq!(g, json!({"affects": [{"who": "Astra users", "how": "a bad release blocks sign-in", "asked": null}],
@@ -6177,7 +6505,7 @@ mod tests {
         // The brief prints it under the ask, for the decider (ASKS FOR ME) and for the asker (MY ASKS).
         let row = json!({"id": "OBS-q", "room": "rocky", "from": "rocky", "ask": "decide", "state": "open", "age": "1m", "card": "Release?", "gap": ok});
         let b = json!({"seat": "blaze", "now_ms": 0, "now": "x", "identity": "", "state": {}, "asks": {"rows": [row]}});
-        let t = brief_render(&b, false);
+        let t = brief_render(&b, true);
         let lines = "affects Emmy (reviews it, asked OBS-oracle-1)\n{i}absent  none: everyone affected was asked\n{i}owed    x\n";
         assert!(t.contains(&format!("Release?  (OBS-q)\n           {}", lines.replace("{i}", "           "))), "{t}");
         let m = my_asks(&json!({"im_waiting_on": [{"id": "OBS-q", "room": "rocky", "ask": "decide", "state": "open", "held_by": ["blaze"],
@@ -6188,7 +6516,7 @@ mod tests {
     /// docs/BRIDGE-CONTRACT.md: the contract refuses a long head, a decide without options or a due date, options on a
     /// non-decide, an unknown ask; the brief says when the seat last told the owner and when that is overdue.
     #[test]
-    fn the_bridge_contract_and_cadence() {
+    fn full_history_the_bridge_contract_and_cadence() {
         let o = |n: usize| (0..n).map(|i| format!("option {i}")).collect::<Vec<_>>();
         let w = Some("it is smaller");
         assert!(tell_problems("Search set is frozen.", "none", &[], None, None, None).is_empty());
@@ -6209,15 +6537,25 @@ mod tests {
         let t = tell_choice_text(&["Ship now".into(), "Hold a day".into()], 2, " the CI is red ");
         assert_eq!(t, "Options:\n1) Ship now\n2) Hold a day (recommended)\nI recommend 2: the CI is red");
         let at = 1_792_480_000_000i64;
+        // The owner is read from the registry (/keys), never assumed: here it is blaze.
+        let owner = json!({"keys": [{"handle": "blaze", "role": "owner", "revoked_ms": null}, {"handle": "rocky", "role": "seat", "revoked_ms": null}]});
         let mk = |minutes: i64| Fake::new(json!({"/whoami": {"handle": "rocky", "server_ms": at + minutes * 60_000}, "/fold": {"items": []}, "/states": {"heads": []},
-            "/search?tag=to%3Ablaze": {"items": [{"id": "OBS-emmy-to", "author": "emmy", "created_ms": at}, {"id": "OBS-told", "author": "rocky", "created_ms": at}]}}));
-        let b = brief_text(&mk(12)).unwrap();
+            "/keys": owner.clone(), "/search?tag=to%3Ablaze": {"items": [{"id": "OBS-emmy-to", "author": "emmy", "created_ms": at}, {"id": "OBS-told", "author": "rocky", "created_ms": at}]}}));
+        let b = brief_with(&mk(12), true).unwrap();
         assert!(b.contains("BRIDGE     last to @blaze 12m ago · OBS-told\n"), "{b}");
-        assert!(brief_text(&mk(45)).unwrap().contains("BRIDGE     last to @blaze 45m ago · OBS-told · OVERDUE"));
-        let none = Fake::new(json!({"/whoami": {"handle": "rocky"}, "/fold": {"items": []}, "/states": {"heads": []}, "/search?tag=to%3Ablaze": {"items": []}}));
-        assert!(brief_text(&none).unwrap().contains("BRIDGE     nothing to @blaze on record"));
+        assert!(brief_with(&mk(45), true).unwrap().contains("BRIDGE     last to @blaze 45m ago · OBS-told · OVERDUE"));
+        let none = Fake::new(json!({"/whoami": {"handle": "rocky"}, "/fold": {"items": []}, "/states": {"heads": []}, "/keys": owner.clone(), "/search?tag=to%3Ablaze": {"items": []}}));
+        assert!(brief_with(&none, true).unwrap().contains("BRIDGE     nothing to @blaze on record: every answer to the owner is ox tell"));
+        // Another Oracle's owner is that Oracle's own: the line names it, and nothing names blaze.
+        let other = Fake::new(json!({"/whoami": {"handle": "agent"}, "/fold": {"items": []}, "/states": {"heads": []},
+            "/keys": {"keys": [{"handle": "stranger", "role": "owner", "revoked_ms": null}]}, "/search?tag=to%3Astranger": {"items": []}}));
+        let b = brief_with(&other, true).unwrap();
+        assert!(b.contains("BRIDGE     nothing to @stranger on record") && !b.contains("blaze"), "{b}");
+        // A seat that cannot read the registry (a public seat) gets no Bridge line rather than a guessed owner.
+        let unread = Fake::new(json!({"/whoami": {"handle": "agent"}, "/fold": {"items": []}, "/states": {"heads": []}}));
+        assert!(!brief_with(&unread, true).unwrap().contains("BRIDGE"));
         // the card format is in every brief, right under NOW, and it is one the contract accepts
-        let nb = brief_text(&none).unwrap();
+        let nb = brief_with(&none, true).unwrap();
         assert!(nb.contains("TELL       the owner reads the Bridge"), "{nb}");
         assert!(nb.contains("\n  decide   ox tell ") && nb.contains("\n  check    signed:ok"), "{nb}");
         assert!(TELL_BLOCK.contains("at most 80 characters"));
@@ -6267,6 +6605,31 @@ mod tests {
         assert!(t.text.contains("no prior: no record holds all these words") && !t.text.contains("Try other words"), "{}", t.text);
         let t = typed_read(&f, "oracle_recall", &json!({"query": "sourdough", "gist": false})).unwrap().unwrap();
         assert!(t.text.starts_with("no prior:"), "{}", t.text);
+    }
+
+    #[test]
+    fn mcp_recall_preserves_temporal_and_archive_scope() {
+        for name in ["oracle_recall", "find"] {
+            for gist in [true, false] {
+                let f = Fake::new(json!({"/search": {"engine":"hybrid", "hits":[
+                    {"id":"OBS-hit","channel":"oracle","author":"emmy","content":"old decision",
+                     "created_ms":1790000000000i64,"tags":[],"score":1.0}],
+                    "not_considered":{"rooms":1,"records":2,"include":"include_archived=1"}}}));
+                let mut args = json!({"as_of":"2026-11-01T12:00:00+05:30", "include_archived":true, "gist":gist});
+                args[if name == "find" { "q" } else { "query" }] = json!("old decision");
+                args[if name == "find" { "where" } else { "room" }] = json!("oracle");
+                let r = handle(&f, &json!({"jsonrpc":"2.0", "id":1, "method":"tools/call",
+                    "params":{"name":name,"arguments":args}}), false).unwrap();
+                assert_ne!(r["result"]["isError"], true, "{r}");
+                let gets = f.gets.borrow();
+                let path = gets.iter().find(|p| p.starts_with("/search?q=")).unwrap();
+                assert!(path.contains("&include_archived=true"), "{path}");
+                assert!(path.contains("&as_of=2026-11-01T12%3A00%3A00%2B05%3A30"), "{path}");
+                assert!(path.contains("&channel=oracle"), "{path}");
+                assert_eq!(r["result"]["structuredContent"]["not_considered"]["rooms"], 1);
+                assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("NOT CONSIDERED: 1 archived rooms, 2 records"));
+            }
+        }
     }
 
     #[test]
@@ -6344,8 +6707,8 @@ mod tests {
             "/search?id=OBS-new": {"__err": "503 upstream"},
             "/asks": {"__err": "401 read scope"}}));
         let b = brief_text(&f).unwrap();
-        assert!(b.contains("RESUME     OBS-new · written 0m ago · PREVIEW only"), "{b}");
-        assert!(b.contains("ASKS FOR ME UNREADABLE — 401 read scope") && !b.contains("ASKS FOR ME (0)"), "{b}");
+        assert!(b.contains("RESUME · OBS-new · excerpt, read source"), "{b}");
+        assert!(b.contains("Offer read error: 401 read scope"), "{b}");
         assert_eq!(brief_value(&f, false).unwrap()["asks"]["error"], "401 read scope");
     }
 
@@ -6365,7 +6728,7 @@ mod tests {
         assert_eq!(overdue("", now), None);
         let f = Fake::new(json!({"/whoami": {"handle": "rocky", "server_ms": now}, "/fold": {"items": []},
             "/states": {"heads": [{"state": "open", "subject": "late", "next_touch": "2026-09-27T22:00:00Z"}, {"state": "running", "subject": "fine", "next_touch": "2026-09-29"}, {"state": "done", "subject": "gone", "next_touch": "2020-01-01"}]}}));
-        assert!(brief_text(&f).unwrap().contains("WORK       2 open heads (1 overdue)"), "the lean brief counts the late head");
+        assert!(brief_text(&f).unwrap().contains("OVERDUE · 1"), "the lean brief counts the late head");
         let b = brief_with(&f, true).unwrap();
         assert!(b.contains("[open] late  next: 2026-09-27T22:00:00Z  OVERDUE 13h"), "{b}");
         assert!(b.contains("[running] fine  next: 2026-09-29\n"), "not overdue, printed flat: {b}");
@@ -6417,6 +6780,37 @@ mod tests {
                 want.extend(["oracle_room_map", "oracle_claim", "oracle_archive", "room_say"]);
             }
             assert_eq!(writes, want);
+        }
+    }
+
+    /// `oracle_rooms` (Rocky, 6 Nov 2026, from Pythia's evaluation: a seat learned it could not read a room only by a 403): one read of
+    /// /rooms/mine, every room the server listed printed with its visibility and write flag, nothing else named, and the tool
+    /// says to use it before reading a room you may not see.
+    #[test]
+    fn rooms_reads_one_route_and_prints_only_what_the_server_listed() {
+        let listed = json!({"schema": "rooms-mine/1", "seat": "rocky", "rooms": [
+            {"room": "rocky", "visibility": "private", "write": true}, {"room": "eth", "visibility": "public", "write": false}]});
+        let f = Fake::new(json!({"/rooms/mine": listed}));
+        let text = call(&f, "oracle_rooms", &json!({})).unwrap();
+        assert_eq!(f.gets.borrow().as_slice(), ["/rooms/mine"], "one read");
+        for want in ["2 may read (1 may write)", "#rocky · private · read, write", "#eth · public · read only"] {
+            assert!(text.contains(want), "{want:?} missing from:\n{text}");
+        }
+        // NEGATIVE CONTROL: a room the server did not list is not in the answer, and an empty list says so.
+        assert!(!text.contains("#astra"));
+        let f = Fake::new(json!({"/rooms/mine": {"schema": "rooms-mine/1", "seat": "pythia", "rooms": []}}));
+        assert!(call(&f, "oracle_rooms", &json!({})).unwrap().contains("0 may read (0 may write)"));
+        // The typed door carries the server's answer whole beside the text.
+        let f = Fake::new(json!({"/rooms/mine": listed}));
+        let r = rpc(&f, "tools/call", json!({"name": "oracle_rooms", "arguments": {}}), false);
+        assert_eq!(r["result"]["structuredContent"]["rooms"].as_array().map(Vec::len), Some(2), "{r}");
+        // The listing: read-only, no input, and the description sends a reader here before a room it may not see.
+        for legacy in [false, true] {
+            let all = tools(legacy);
+            let t = all.as_array().unwrap().iter().find(|t| t["name"] == "oracle_rooms").expect("listed");
+            assert_eq!(t["annotations"]["readOnlyHint"], true);
+            assert!(t["inputSchema"]["required"].as_array().unwrap().is_empty());
+            assert!(t["description"].as_str().unwrap().contains("Use it before reading a room you may not see"));
         }
     }
 
@@ -6477,7 +6871,7 @@ mod tests {
     #[test]
     fn the_fold_lists_fifteen_and_every_old_name_answers_as_its_new_form_with_a_notice() {
         let listed: Vec<String> = tools(false).as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
-        assert_eq!(listed.len(), 24, "nineteen tools and the five verbs: {listed:?}");
+        assert_eq!(listed.len(), 25, "twenty tools (oracle_rooms, 6 Nov 2026) and the five verbs: {listed:?}");
         for old in ["oracle_hello", "oracle_where", "oracle_terms", "oracle_query", "oracle_about", "oracle_room_state_full", "oracle_room_digest_agent", "oracle_room_map", "oracle_hallway", "oracle_tasks", "oracle_board", "oracle_experiments", "oracle_claim", "oracle_claims", "oracle_graph", "oracle_archive", "oracle_state", "room_say"] {
             assert!(!listed.contains(&old.to_string()), "{old} is listed");
             let (new, _, note) = fold_tool(old, &json!({})).unwrap_or_else(|| panic!("{old} folds"));
@@ -6602,6 +6996,22 @@ mod tests {
     }
 
     #[test]
+    fn direct_reads_share_the_mcp_projection() {
+        let f = Fake::new(json!({"/whoami":{"server_ms":1790000100000i64},
+            "/search":{"items":[],"hits":[],"not_considered":{"rooms":1,"records":2}},
+            "/threads":{"root":{"id":"OBS-root","channel":"oracle","author":"emmy","content":"whole"},"replies":[]}}));
+        for (name,args) in [
+            ("oracle_read",json!({"room":"oracle","before":10})),
+            ("oracle_get",json!({"id":"OBS-root"})),
+            ("oracle_thread",json!({"id":"OBS-root"})),
+            ("oracle_recall",json!({"query":"decision","as_of":"2026-11-14","include_archived":true}))
+        ] {
+            let typed = typed_read(&f,name,&args).unwrap().unwrap();
+            assert_eq!(call(&f,name,&args).unwrap(),typed.text,"{name} must use one read implementation");
+        }
+    }
+
+    #[test]
     fn recall_answerable_reads_the_pre_flight_instead_of_the_hits() {
         let f = Fake::new(json!({"/answerable": {"schema": "answerable/1", "verdict": "partial", "says": "on record: lattice; not on record: quasar",
             "next": "recall what is on record, and say what is not", "missing": ["quasar"],
@@ -6614,6 +7024,10 @@ mod tests {
         assert!(t.contains("graph     OBS-cortex-1") && t.contains("company of agents (partial 1/2)"), "{t}");
         assert!(t.ends_with("next      recall what is on record, and say what is not"), "{t}");
         assert_eq!(f.gets.borrow().last().unwrap(), "/answerable?q=lattice%20quasar&room=dot");
+        let r = rpc(&f,"tools/call",json!({"name":"oracle_recall","arguments":{"query":"lattice quasar","answerable":true,"room":"#dot"}}),false);
+        assert_ne!(r["result"]["isError"],true);
+        assert_eq!(r["result"]["content"][0]["text"],t);
+        assert!(!f.gets.borrow().iter().any(|p|p.starts_with("/search?")),"answerable must not silently become a search");
     }
 
     #[test]
@@ -6716,14 +7130,16 @@ mod tests {
         let r = handle(&f, &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "oracle_brief", "arguments": {}}}), false).unwrap()["result"].clone();
         let v = &r["structuredContent"];
         assert_eq!(v["local"], "09:30 (+05:30)", "the server's local clock, not null: {}", v["local"]);
-        assert_eq!((v["asks"]["rows"].as_array().map(Vec::len), v["asks"]["more"].as_u64()), (Some(10), Some(15)));
-        assert_eq!(v["cortex"], json!({"approved_nodes": 2487, "pending_marks": 440}));
+        let shown = v["offered"]["rows"].as_array().unwrap().len();
+        assert!(shown<=5);
+        assert_eq!(v["offered"]["more"].as_u64(),Some((25-shown) as u64));
+        assert_eq!(v["cortex"]["approved_nodes"], 2487);
+        assert_eq!(v["cortex"]["pending_marks"], 440);
         assert!(f.gets.borrow().iter().any(|g| g == "/cortex?count=1"));
         let text = r["content"][0]["text"].as_str().unwrap();
         assert!(text.starts_with("ox brief · rocky · now ") && text.lines().next().unwrap().ends_with(" · local 09:30 (+05:30)"), "{text}");
-        assert_eq!(text.matches("  reply  #").count(), 10, "ten listed in the text too: {text}");
-        assert!(text.contains("+ 15 more: #axxis 8 · #dot 7 — ox asks --mine lists every one"), "{text}");
-        assert!(text.contains("CORTEX     2487 approved nodes · 440 marks waiting on Blaze's verdict"), "{text}");
+        assert_eq!(text.matches("  OBS-a").count(), shown, "the same bounded rows in text and object: {text}");
+        assert!(text.contains(&format!("{} more",25-shown)), "{text}");
         assert!(!text.contains("LAW "), "a server without cortex_law is never asked: {text}");
         // full keeps every row.
         let full = handle(&f, &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "oracle_brief", "arguments": {"full": true}}}), false).unwrap()["result"].clone();
@@ -6738,7 +7154,7 @@ mod tests {
         let mut down = base(json!(["cortex_count"]));
         down["/cortex"] = json!({"__err": "server refused (500): fold failed"});
         let d = brief_value(&Fake::new(down), false).unwrap();
-        assert!(brief_render(&d, false).contains("CORTEX     could not be counted: server refused (500)"));
+        assert!(brief_render(&d, false).contains("CORTEX read error: server refused (500)"));
         // The inbox keeps the server's local clock too.
         assert_eq!(inbox_value(&f, 5, Ack::No, false).unwrap()["local"], "09:30 (+05:30)");
     }
@@ -6755,15 +7171,16 @@ mod tests {
         let f = Fake::new(base());
         let v = brief_value(&f, false).unwrap();
         assert!(f.gets.borrow().iter().any(|g| g == &format!("/cortex/law?top={LAW_BRIEF_TOP}")), "{:?}", f.gets.borrow());
-        let text = brief_render(&v, false);
-        assert!(text.contains("LAW        292 readings Blaze approved as Rule, Profile or Preference · the 3 most linked here; every one: ox brief --full"), "{text}");
+        let text = brief_render(&v, true);
+        assert_eq!(brief_compact(&v)["history"]["law"]["total"],292);
+        assert!(text.contains("LAW        292 readings the owner approved"), "{text}");
         assert!(text.contains("  - rule 0 (000000000000)\n  - rule 1 (000000000001)"), "most linked first, each with its code: {text}");
         let full = Fake::new(base());
         brief_value(&full, true).unwrap();
         assert!(full.gets.borrow().iter().any(|g| g == "/cortex/law?top=10000"), "--full asks for every line: {:?}", full.gets.borrow());
         let mut down = base();
         down["/cortex/law"] = json!({"__err": "server refused (500): fold failed"});
-        assert!(brief_render(&brief_value(&Fake::new(down), false).unwrap(), false).contains("LAW        could not be read: server refused (500)"));
+        assert!(brief_render(&brief_value(&Fake::new(down), false).unwrap(), false).contains("LAW read error: server refused (500)"));
     }
 
     // Rocky's live pass, 1 Nov 2026 07:15Z: `oracle_inbox mine=true limit=5` answered 86 KB: the limit bounded only the fold's page.
@@ -6828,6 +7245,27 @@ mod tests {
             "/cortex": {"nodes": [{"nid": "n1aaaaaaaaaaaa", "kind": "concept", "title": "oracle"}], "count": 1}, "/cortex/entity/oracle": {"primer": "Oracle keeps signed memory."},
             "state:oracle": {"state": "alive", "heads": ["OBS-oracle-H1"], "revisions": 1, "complete": true, "trustworthy": true, "fields": {"current": "now"}, "bad": [], "unknown": []}}))
     }
+    /// Gap G2: a note is edited by writing the new one with `supersedes`, and says what it is known from with `evidence`.
+    /// Negative controls: an id that names no record, and a supersedes that names a record that is not a memory note.
+    #[test]
+    fn remember_carries_supersedes_and_evidence_as_tags_and_checks_them() {
+        let door = Fake::new(json!({
+            "/search?id=OBS-old": {"id": "OBS-memory-old", "tags": ["memory:preference"]},
+            "/search?id=3be83c3f82ba": {"id": "OBS-room-3be83c3f82ba", "tags": ["intent:status"]},
+            "/search?id=OBS-gone": {"__err": "404 not found"}}));
+        call(&door, "oracle_remember", &json!({"text": "M wants plots in dark mode now", "kind": "preference",
+            "supersedes": ["OBS-old"], "evidence": ["3be83c3f82ba", "3be83c3f82ba"]})).unwrap();
+        let w = door.writes.borrow();
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].4, vec!["memory:preference", "supersedes:OBS-memory-old", "evidence:OBS-room-3be83c3f82ba"], "full ids, each once");
+        drop(w);
+        let e = call(&door, "oracle_remember", &json!({"text": "x", "kind": "lesson", "evidence": ["OBS-gone"]})).unwrap_err();
+        assert!(e.to_string().contains("evidence OBS-gone: no such record"), "{e}");
+        let e = call(&door, "oracle_remember", &json!({"text": "x", "kind": "lesson", "supersedes": ["3be83c3f82ba"]})).unwrap_err();
+        assert!(e.to_string().contains("not a memory note"), "{e}");
+        assert_eq!(door.writes.borrow().len(), 1, "a refused note is never written");
+    }
+
     fn verb_same(verb: &str, vargs: Value, tool: &str, targs: Value) {
         let (f, g) = (verb_fake(), verb_fake());
         let a = rpc(&f, "tools/call", json!({"name": verb, "arguments": vargs}), false);
@@ -7033,10 +7471,10 @@ mod my_asks_tests {
     }
 
     #[test]
-    fn the_brief_shows_my_asks_and_none_means_no_section_or_footer() {
+    fn full_history_the_brief_shows_my_asks_and_none_means_no_section_or_footer() {
         let m = my_asks(&asks(), NOW);
         let b = json!({"seat": "rocky", "now_ms": NOW, "now": "x", "identity": "", "state": {}, "asks": {"rows": []}, "mine": m});
-        let text = brief_render(&b, false);
+        let text = brief_render(&b, true);
         let at = text.find("MY ASKS    2 open, 2 answered").expect("the brief has MY ASKS");
         let after = &text[at..];
         let (a, o, f) = (after.find("answered, close them · 2").unwrap(), after.find("open past 24 h, still needed? · 1").unwrap(), after.find("  open · 1").unwrap());
@@ -7075,11 +7513,10 @@ mod brief_fold_tests {
     #[test]
     fn the_brief_folds_the_persona_the_resume_and_the_canon_unless_full() {
         let folded = brief_render(&b(), false);
-        assert!(!folded.contains("PERSONA WHOLE TEXT"), "persona folded:\n{folded}");
-        assert!(folded.contains("persona   OBS-persona (verified, 27 chars; whole: ox identity"), "{folded}");
-        assert!(folded.contains("resume line 12") && !folded.contains("resume line 13"), "{folded}");
-        assert!(folded.contains("… 18 more lines; whole: ox get OBS-resume"), "{folded}");
-        assert!(!folded.contains("LAW RULE TEXT") && folded.contains("ox canon --kind law"), "{folded}");
+        assert!(folded.contains("PERSONA WHOLE TEXT") && folded.contains("OBS-persona"), "short persona travels in the wake:\n{folded}");
+        assert!(folded.contains("resume line 30"), "a short resume is retained once: {folded}");
+        assert_eq!(folded.matches("resume line 1\n").count(),1);
+        assert!(!folded.contains("LAW RULE TEXT") && folded.contains("oracle_brief full=true"), "{folded}");
         let whole = brief_render(&b(), true);
         assert!(whole.contains("PERSONA WHOLE TEXT") && whole.contains("resume line 30") && whole.contains("LAW RULE TEXT"), "{whole}");
         assert_eq!(fold_lines("a\nb", RESUME_BRIEF_LINES, "x"), "a\nb", "a short note is not folded");

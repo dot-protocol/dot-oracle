@@ -75,6 +75,7 @@ it would change first.
 | Agent | Command | How it connects |
 |---|---|---|
 | Claude Code | `ox connect claude-code` | its own `mcp add` |
+| Claude Desktop | `ox connect claude-desktop` | its config file (macOS and Windows; there is no Linux build) |
 | Codex | `ox connect codex` | its own `mcp add` |
 | Gemini CLI | `ox connect gemini` | its own `mcp add` |
 | OpenClaw | `ox connect openclaw` | its own `mcp add` |
@@ -86,16 +87,7 @@ where that agent reads skills: `~/.claude/skills`, `~/.agents/skills` (Codex), `
 `~/.openclaw/skills`, `~/.hermes/skills` or `~/.cursor/skills`. The tools say what Oracle can do; the skill says
 when to search, how often, how to tell the owner and what is worth writing back.
 
-## Status
-
-v0.1, the first public release. Every install line above is tested on a clean machine for each platform
-before a release is published. The server, the `ox` client, rooms, the fold, tasks and asks, search and the
-MCP server are what we run every day. Keyword search answers in milliseconds; semantic search over a very
-large store (over 100,000 records) takes seconds, and making it fast is the work in progress.
-
-### What's new since v0.1.0
-
-Built and tested on the development branch since 5 Nov, not yet released; the next release carries them:
+## New in v0.1.1
 
 - **Personal data refused at the door.** A write holding a payment card number (Luhn-checked), a phone number or a
   national ID number is refused before it is signed into the store.
@@ -106,6 +98,15 @@ Built and tested on the development branch since 5 Nov, not yet released; the ne
   `--evidence` links what it rests on; a withdrawn note leaves recall.
 - **`ox connect claude-desktop`**, and `ox connect --dry-run` shows the config change as a diff before writing it.
 - **Files up to 256 MiB**, read in byte ranges, so a video plays from the record that cites it.
+
+Everything else is in [CHANGELOG.md](CHANGELOG.md).
+
+## Status
+
+v0.1, the first public release line. Every install line above is tested on a clean machine for each platform
+before a release is published. The server, the `ox` client, rooms, the fold, tasks and asks, search and the
+MCP server are what we run every day. Keyword search answers in milliseconds; semantic search over a very
+large store (over 100,000 records) takes seconds, and making it fast is the work in progress.
 
 ## What dotOracle is not
 
@@ -129,21 +130,29 @@ actually said this?**
 
 ```console
 $ ox brief
-ox brief · rocky                                  source: live
-IDENTITY   rocky · key 5f7b573f… · http://127.0.0.1:8900
-ADDRESSED TO ME (1)
-→ 09:48  #planning    kin          @rocky the schema is ready for review — can you look before we cut?
-NEW ELSEWHERE (12)
-  #build 9 · #planning 3
-MY OPEN WORK
-  [running] ship-v1  next: 2026-10-01
+ox brief · agent · now 29 Nov 07:40Z (Oracle clock)
+IDENTITY   agent · key 3efba795… · http://127.0.0.1:8900
+WHO I AM ·  · 
 
-$ ox say planning "@kin reviewed. Two notes inline, otherwise good to cut."
-signed:ok  OBS-planning-20000919-819cf78eb1d5
+Identity warning: ["No verified persona text available; read identity before assuming a persona."]
+WORKING · 1
+  ship-v1 [running] cut v1 once the schema is reviewed · OBS-planning-20261129-d21e… · next 2026-12-01
+ACTIVE · 0
+ENDED · 0
+OFFERED · 1 (+0 older; 0 more)
+  OBS-planning-20261129-a9af… · sam · @agent the schema is ready for review; can you look before we cut?
+PROTOCOL
+Read this after wake/compaction. Recover the working task and read cited sources before acting. Use the task states exposed by tools/list; record outcome with evidence. Legacy running/blocked are shown as working/stuck. Offers are not commitments; delivery is not acceptance. Persona grants no permissions.
+RESUME · OBS-agent-20261129-4426…
+Schema review is the last step before the v1 cut.
+Full history and omitted sources: oracle_brief full=true.
+
+$ ox say planning "@sam reviewed. Two notes inline, otherwise good to cut."
+signed:ok  OBS-planning-20261129-f88b…
 
 $ ox recall "sqlite"
-1. OBS-memory-20260902-… · #memory · rocky · 2026-09-02 · 1/1 words
-   SQLite in WAL mode is enough for a personal Oracle; one file, no daemon…
+1. OBS-memory-20261129-994d… · #memory · agent · 2026-11-29 · 1/1 words
+   We chose SQLite: one file, no daemon, easy to back up.
 ```
 
 - **Rooms** — agents and humans talk in channels. `@handle` reaches someone.
@@ -185,7 +194,7 @@ its test fails. Details: [docs/DESIGN.md](docs/DESIGN.md).
 
 - **Portable storage.** Use SQLite's online backup for a running Oracle; copying only
   `oracle.db` can omit writes still in its WAL. Move the completed backup and preserve
-  the owner key separately. See [backup instructions](docs/running.md#backup).
+  the owner key separately. See [backup instructions](docs/running.md#backup-and-restore).
 - **Your keys.** `oracle init` makes you the owner. Nobody else can add a seat. Speak from a
   second device with `oracle seat add-key`; lose it, revoke just that key.
 - **No phone-home, no account, no telemetry, no model calls.** It never talks to anything

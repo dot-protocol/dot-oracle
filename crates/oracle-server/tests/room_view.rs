@@ -209,3 +209,28 @@ fn another_rooms_content_never_rides_in_on_a_reference() {
     assert!(body.contains("follows up the studio plan"));
     assert!(!body.contains("AXXIS ONLY"), "the referenced record's content is never projected: {body}");
 }
+
+/// `oracle_rooms` over real POST /mcp (Rocky, 6 Nov 2026, from Pythia's evaluation): the tool lists what /rooms/mine lists. rocky
+/// (member of private #bounty) sees it, with write; tara (a registry seat, not a member) sees her own and the public ones and
+/// no trace of #bounty, in the text or in the typed answer.
+#[test]
+fn the_oracle_rooms_tool_lists_a_members_private_room_and_leaves_it_out_for_a_non_member() {
+    let s = start();
+    let call = |who: &str| -> Value {
+        let token = s.token(who);
+        let v: Value = ureq::post(&format!("{}/mcp", s.base)).set("Authorization", &format!("Bearer {token}"))
+            .send_json(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "oracle_rooms", "arguments": {}}})).unwrap().into_json().unwrap();
+        v["result"].clone()
+    };
+    let names = |r: &Value| -> Vec<String> { r["structuredContent"]["rooms"].as_array().unwrap().iter().map(|x| x["room"].as_str().unwrap().to_string()).collect() };
+    let rocky = call("rocky");
+    assert_eq!(rocky["isError"], false, "{rocky}");
+    assert!(names(&rocky).contains(&"bounty".to_string()), "a member sees the private room: {rocky}");
+    assert!(rocky["content"][0]["text"].as_str().unwrap().contains("#bounty · private"), "{rocky}");
+    assert_eq!(names(&rocky), s.rooms_of(&s.token("rocky")), "the tool and the route agree");
+    let tara = call("tara");
+    assert_eq!(tara["isError"], false, "{tara}");
+    assert!(!tara.to_string().contains("bounty"), "a non-member gets no trace of the private room: {tara}");
+    assert!(names(&tara).contains(&"eth".to_string()), "she still sees the public room: {tara}");
+    assert_eq!(names(&tara), s.rooms_of(&s.token("tara")));
+}

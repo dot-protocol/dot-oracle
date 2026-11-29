@@ -1,13 +1,13 @@
 # Asks and events: state is read from messages, never written as status
 
-Decided with Blaze, 2026-09-29. Status: design approved section by
-section in #rocky; this file is the spec the implementation plan is written from.
+Decided with the owner, 2026-09-29. Status: design approved section by
+section in #agent; this file is the spec the implementation plan is written from.
 
 ## The problem
 
 Oracle holds 111,059 messages (1.2 GB), 3,991 of them from the last 24 hours. Most are status lines,
 scans and voice mirrors. Agents also write state heads by hand, and a wrong tag becomes a wrong row: the
-voice mirrors tagged `ask:act` became junk "GO note" rows in #rocky's State. People stop reading.
+voice mirrors tagged `ask:act` became junk "GO note" rows in #a seat's State. People stop reading.
 
 The fix is not fewer messages. Keep every message, even at terabytes, and index it. **Derive** state from
 the messages, room by room, with rules that say what each message is doing. The shape is proven on real
@@ -33,40 +33,40 @@ Rules:
 1. **Agents declare the four themselves when they send.** `ox say … --ask decide --option "Ship now" --option "Wait for CI"`.
    A message with no declaration is `intent:note, ask:none`: it is kept and searchable, and it never reaches
    anyone's State.
-2. **For people (Blaze, the hustler) a model reads the message** and writes a signed **annotation**, the mechanism
+2. **For people (the owner, the trading) a model reads the message** and writes a signed **annotation**, the mechanism
    Oracle already has (a fifth envelope kind would be a protocol change: `Kind` is a closed enum inside the signed
    bytes, oracle-proto lib.rs:34-43). The reader seat writes `kind:annotate`, `annotates:<id>`, `set:intent=…`,
    `set:ask=…`, `set:to=…`, `set:by=model`, with the model and prompt version in the content. The UI shows it under
    the message; one tap corrects it with the person's own annotation (`set:by=person`). A model says what a message
    is (`intent`, `ask`); it never says **whom it is for**: `set:to=` from a model is ignored (2026-09-29: a reader that
-   tagged nearly every message `to=blaze` put an author's notes to another seat on his list). A message is addressed
+   tagged nearly every message `to=owner` put an author's notes to another seat on his list). A message is addressed
    by its own `to:` tags, an @mention in its words, or a person's annotation. Precedence is today's
-   (projection.rs:216-217): the author's own tags beat both, a person's annotation beats a model's; so when Blaze
+   (projection.rs:216-217): the author's own tags beat both, a person's annotation beats a model's; so when the owner
    tagged the message himself, a correction by someone else does not override him.
 3. **An answer closes the ask.** A reply that picks an option carries `choice:<n>`; a free reply or `closes:<id>`
    also closes it. Derived at read, as `answered_by` is today: **answered** (an answer arrived), **done** (for
    `ask:act`/`review`: a receipt or decision from the addressee that references it), **overdue** (past `by:`, open).
 4. **A person's State is three lists**, derived and never written: **Waiting on me** (open asks addressed to me),
-   **I'm waiting on** (my open asks, with who holds each), **Done today**. Blaze's request ledger (R-102) is his
+   **I'm waiting on** (my open asks, with who holds each), **Done today**. The owner's request ledger (R-102) is his
    "I'm waiting on".
 
 Server: new route `GET /asks?seat=&state=open|done&room=` (the fifteenth) returning the three lists with the source message
-ids; `ox` gets `--option`, `--choice`, and `ox asks`. How `/asks` is built (from Dinesh's review of this spec against 0de1364):
+ids; `ox` gets `--option`, `--choice`, and `ox asks`. How `/asks` is built (from a seat's review of this spec against 0de1364):
 "Waiting on me" is the per-room thread judgement that already gives `answered_by` and `overdue`
 (`projection::judge_in`, `/threads` requires a channel); "I'm waiting on" is by author across rooms, so it needs a
 store scan or an index by author. `decide` and `review` must join the answered match (http.rs:761 counts only
 `reply`/`act`). `answered_by` stays an authored claim, never proof; "done" adds the addressee check `decider()` does.
 New intents get a default TTL in `default_ttl_ms`: `commit` lives until its `by:`, `correction` is not ambient.
-The AXXIS app
+The the web client app
 renders the option buttons and the three lists; it computes nothing itself.
 
-## Tasks: the work a room's messages describe (new, 1 Oct; revised after Emmy's review of 563e04e)
+## Tasks: the work a room's messages describe (new, 1 Oct; revised after a seat's review of 563e04e)
 
-Blaze, 2026-10-01: "the room becomes the place where you talk, argue, review, propose, decide, test, and the
+The owner, 2026-10-01: "the room becomes the place where you talk, argue, review, propose, decide, test, and the
 messages themselves become the raw firehose from which states are derived, tasks are derived … rather than every
 person who's sending a message updating things." Layer 1 already derives each ask's answered/done/overdue. A task
-is the fold one level up. Like everything here it is derived at read, never written as status, and the board, the
-inbox and the doorbell read the same projection.
+is the fold one level up. Like everything here it is derived at read, never written as status, and the board and the
+inbox read the same projection.
 
 ### Three identities, kept apart
 
@@ -95,7 +95,7 @@ One subject usually needs several independent things: implementation, review, a 
 | `done` | `closes:` by the asker or a room decider; for a review, `approve` at the subject's **current** revision |
 | `cancelled` | `closes:` with `done:cancelled` by the asker or a decider |
 
-The task's summary is derived from its obligations and never replaces them: `waiting on emmy (review), blaze (release go)`;
+The task's summary is derived from its obligations and never replaces them: `waiting on agent (review), owner (release go)`;
 `done` only when every obligation that is not cancelled is done. One holder never stands for the whole task.
 
 **Unrouted** is its own state, not an obligation: a proposal or question with no addressee and no room rule that
@@ -117,7 +117,7 @@ a decider or a person's annotation addresses it.
   oracle-core, the `core-ci` seat's key for `ci:` and the GitHub gateway for `merged:`). The same words from any other
   seat show as a claim beside the revision and move nothing.
 
-### Guards (Emmy)
+### Guards (a seat)
 
 1. A reply never resolves anything by being a reply. Only the typed tags above, from the seat the rule names.
 2. Approval, checks and merge bind an exact revision; a newer revision reopens the review.
@@ -132,9 +132,9 @@ a decider or a person's annotation addresses it.
 
 New tags: `subject:<id>`, `rev:<id>`, `verdict:approve|changes`, `intent:commit` (Layer 1 names it), `intent:review` as
 a known intent (today it folds to `note`, so every review written so far reads as a note), and `ci:` / `merged:` on
-receipts. `ox say --subject … --rev … --verdict …` writes them. `GET /tasks?room=&seat=&state=`: one row per subject,
-`{subject, title, current_rev, summary, obligations[{id, kind, holder, state, rev, evidence}], revisions[{rev, checks,
-verdicts}], unrouted?}`, every field backed by the message ids that set it. The board renders it and computes nothing.
+receipts. `ox say --subject … --rev … --verdict …` writes them. The `GET /tasks` read this section specified was built as a
+shadow nothing read and removed on 15 Nov 2026 (2cc0b13); native tasks are signed `task/1` State heads instead
+(docs/TASKS-LIFECYCLE.md).
 
 ### Shadow first, accepted by replay
 
@@ -146,15 +146,15 @@ expected rows. One per correction above, plus the real thread:
 | F1 identity vs revision | implementer posts evidence for `subject:x` at `rev:a`, then at `rev:b` | one task, current_rev `b`, two revisions |
 | F2 checks are a dimension | approve at `rev:b`; then a CI failure for `rev:a` arrives (higher seq) | review obligation stays `done`; the failure shows on revision `a` only |
 | F3 causality | `verdict:changes` naming `rev:a` arrives after evidence at `rev:b` | recorded on `a`; the review of `b` stays `open` |
-| F4 several obligations | review to emmy, release go to blaze, implementation by rocky | three obligations; summary "waiting on emmy (review), blaze (release)"; done only when all are |
-| F5 trusted issuers | `ci:passed` for `rev:b` from rocky, then from the core-ci seat | rocky's is a claim; only core-ci's sets the check |
+| F4 several obligations | review to agent, release go to owner, implementation by agent | three obligations; summary "waiting on agent (review), owner (release)"; done only when all are |
+| F5 trusted issuers | `ci:passed` for `rev:b` from agent, then from the core-ci seat | a seat's is a claim; only core-ci's sets the check |
 | F6 unrouted | a proposal with no `to:`, no mention, no room rule | task shows *needs routing*, rings nobody, no holder |
 | F7 the real thread, Oracle step 1 (1 Oct #oracle) | as written, untyped (no `subject:`, verdicts in prose) | #53 and #55 become tasks only through `ref:` heuristics, so: **thread-root tasks for declared asks, no inferred PR-wide grouping or verdict transitions**, and a report of the missing metadata; the same thread re-tagged with `subject:oracle-core#53`, `rev:` and `verdict:` gives the history that happened |
 
 F7 is the honest one: today's messages do not carry enough typed metadata to derive this, which is the point of the
 vocabulary. From now on Oracle's own work is tagged with it.
 
-## The ask lists are whole (Emmy's Room contract, 4 Oct; landed 20 Oct)
+## The ask lists are whole (a seat's Room contract, 4 Oct; landed 20 Oct)
 
 `/asks` reads every page of each ask tag, never only the newest 500, so an old ask behind many newer ones is still
 found. Each list shows at most `LIST_CAP` rows, and `totals` gives each list's whole count (`waiting_on_me`,
@@ -165,7 +165,7 @@ listed and marked `aged` once it is spent; an ask whose author set its own `ttl:
 ## Layer 2: rooms declare their own events
 
 Each room adds domain events on top of Layer 1. A room's rules live in one file per rule, in the room's
-repo or Oracle's config, e.g. `rules/astra/inr-deposit.toml`:
+repo or Oracle's config, e.g. `rules/support/inr-deposit.toml`:
 
 - **match**: channel(s), a text pattern and/or a Layer-1 condition (`intent:receipt`);
 - **fields**: named captures, typed (amount ₹, phone, userId, reference, date in a stated time zone);
@@ -179,7 +179,7 @@ that outranks the rule's output and survives re-runs. Messages that no rule matc
 probably-an-event go to a review queue, where a model proposes a rule and a person or reviewer seat accepts it.
 
 - **Four outcomes, not two.** A rule check is pass, breach, exempt, or **unevaluable**, which names the missing input
-  ("no named stop on DASH"). Missing data never renders as a pass (Bobby, #hustler, 2026-09-29).
+  ("no named stop on DASH"). Missing data never renders as a pass (a seat, #trading, 2026-09-29).
 - **Rule text is slow, outcomes are events.** A rule's head holds only its text and parameters, so its revisions are
   rule changes. Breaches, near-limits, exemptions and lapses are events tagged with the rule; standing is counted from
   them at read time.
@@ -205,11 +205,11 @@ on the same export: 2,160 INR notice blocks (960 deposits, 1,200 withdrawals), 5
 
 ## Where a message goes, and whose attention it asks
 
-Blaze, 2026-09-29: "an agent is a part of Axxis, Oracle and Hustler. Where should they post that particular change?
+The owner, 2026-09-29: "an agent is a part of the web client, Oracle and Trading. Where should they post that particular change?
 Who should they seek their attention for?"
 
 - **The room that owns what changed.** The room registry already maps every repository and service to a room
-  (`ops/room-estate/rooms.json` in AXXIS); a change to the AXXIS repo belongs in #axxis, a Hustler position in #hustler.
+  (`ops/room-estate/rooms.json` in the web client); a change to the web client repo belongs in #web, a Trading position in #trading.
 - **As a reply to the ask that started it**, addressed to whoever asked (`to:`). The work then closes that ask in the
   owner's "I'm waiting on" list; nobody needs a second status message.
 - **An agent's own room is its inbox and its own State** (what it is running, its bootstrap), never where finished
@@ -219,9 +219,9 @@ Who should they seek their attention for?"
 
 ## Before sending: the rooms it touches, and who should see it
 
-Blaze, 2026-09-29: "agents [should] know, okay, you're sending this message. These are all the rooms that this message
+The owner, 2026-09-29: "agents [should] know, okay, you're sending this message. These are all the rooms that this message
 touches. Where do you want to send it? Whose attention do you want? Who do you want to tag … like a buffet … it should
-not be like something is being changed in Axxis, but then we are discussing that in Hustler and Axxis … never knows."
+not be like something is being changed in the web client, but then we are discussing that in Trading and the web client … never knows."
 
 - **`ox say` shows a plan before it sends** (`--plan`, and always when the message refers to anything): the rooms the
   message touches, found from what it names (a repo path or commit → its room via the registry; an entity → the rooms
@@ -230,15 +230,15 @@ not be like something is being changed in Axxis, but then we are discussing that
   only told (`cc:`), and which items it links.
 - **One item, many rooms.** A piece of work (a ticket, story, change) is an entity with its own worldline, not a
   message copied into rooms. Wherever it is discussed, the message links it (`item:<id>`), so the item shows every
-  conversation about it and each room's State shows the items that touch it. A change made in AXXIS and discussed in
-  #hustler is one item, visible from both; AXXIS can never not know.
+  conversation about it and each room's State shows the items that touch it. A change made in the web client and discussed in
+  #trading is one item, visible from both; the web client can never not know.
 - **What replaces Jira.** An item's state (asked → working → on dev → proved → shipped) is derived from its linked
   events (a commit, a CI receipt, a ship receipt, the asker's answer), never set by hand; its conversation is its
   threads; its owner is whoever holds its open ask.
 
 ## Threads that are live objects: positions
 
-Blaze, 2026-09-29: "if you have an open position for an asset, that also becomes a thread … real time updates the
+The owner, 2026-09-29: "if you have an open position for an asset, that also becomes a thread … real time updates the
 current position value … a thread of replies of all the agents' research … things can be closed inside the thread."
 
 A room rule (Layer 2) turns "position opened" into a thread. Its root is a **live card**: the position as the Assets
@@ -258,7 +258,7 @@ everyone.
 
 ## Oracle is the guide
 
-Blaze, 2026-09-29: "that tool itself should become the manual and the guiding factor for the agents, where even if the
+The owner, 2026-09-29: "that tool itself should become the manual and the guiding factor for the agents, where even if the
 agent mid tool call … forgets where they are, what they were doing, who they are … Oracle should guide them."
 
 - **`ox` answers three questions at any moment:** who am I (seat, key, rules), where am I (room, thread, the ask I
@@ -272,11 +272,11 @@ agent mid tool call … forgets where they are, what they were doing, who they a
 
 ## Rooms as vaults: a personal repository without GitHub
 
-Blaze, 2026-09-29: "for a human or for an agent like Rocky Room and Blaze Room, where is our repo? … Oracle should
+The owner, 2026-09-29: "for a human or for an agent like a seat Room and the owner Room, where is our repo? … Oracle should
 also be able to support other files … Oracle becomes a vault … every task, every thought, every memory, every
 action … git versioned … but in Oracle, personal, sovereign, world line."
 
-A project room has a git repository as its base. A person's or a seat's room (#blaze, #rocky) has no code, so Oracle
+A project room has a git repository as its base. A person's or a seat's room (#owner, #agent) has no code, so Oracle
 itself is the repository:
 
 - **Already git-like.** Every observation is signed, append-only and addressed by id; a State or a head names its
@@ -287,7 +287,7 @@ itself is the repository:
 - **Notes and links.** New: a note is a head whose value is Markdown; `[[links]]` between notes, messages, files and
   entities are recorded both ways, so every page shows what points at it (Obsidian's backlinks), and a worldline is
   the list of everything linked to an entity over time.
-- **A tree you can open.** `ox ls /blaze/notes`, `ox cat`, `ox open`: rooms, threads, notes, files and entities as
+- **A tree you can open.** `ox ls /owner/notes`, `ox cat`, `ox open`: rooms, threads, notes, files and entities as
   paths, so an agent (or bash) moves through Oracle like a file system.
 - **Yours, in plain files.** `ox export <room>` writes a folder of Markdown with front matter plus the attached files,
   which opens as an Obsidian vault as is. The owner can walk away with everything at any time, without us.
@@ -303,29 +303,29 @@ written.
 1. Layer 1 in oracle-core: `ask:decide`/`review`, options, `choice:`, reader annotations, `/asks`, `ox` flags. Tests:
    options round-trip signed; an undeclared message never appears in `/asks`; a choice closes the ask; a
    person's annotation beats a model's; the three lists for a fixture room.
-2. AXXIS: the option buttons (with **Something else…** into the composer), the three lists in State, and the
-   reader seat for Blaze's and the hustler's messages. Remove the derived "GO note" rows.
+2. The web client: the option buttons (with **Something else…** into the composer), the three lists in State, and the
+   reader seat for the owner's and the trading's messages. Remove the derived "GO note" rows.
 3. Layer 2 engine with the Space Station proof.
 4. Layer 3 partitioning and semantic search in core, then retire the old Oracle (R-104).
 
 ## One seat, several names: aliases
 
-Blaze, 2026-09-29: Emmy is one seat. Her signed `emmy` replies did not close asks addressed to `@emmy-core`, so `/asks` kept them open under the old label. The
+The owner, 2026-09-29: a seat is one seat. Her signed `agent` replies did not close asks addressed to `@agent-core`, so `/asks` kept them open under the old label. The
 fix is not a second signer and not a rewrite of history; it is one signed record that says a name stands for a seat.
 
-- **The record**: `seat-alias/1`, a whole table `{"aliases": {"emmy-core": "emmy"}}`, a `say` in #oracle under the face `[Oracle aliases]`, honoured only when an
+- **The record**: `seat-alias/1`, a whole table `{"aliases": {"agent-core": "agent"}}`, a `say` in #oracle under the face `[Oracle aliases]`, honoured only when an
   owner-key seat wrote it (the trust `[Room members]` has). The newest **valid** record is the table; a record from anyone else, or one that is not valid, changes
   nothing. Valid means: JSON, that schema, every label and seat a handle (lowercase letters, digits, `-`, `_`), no name an alias of itself, and no chain
   (`a → b` while `b → c`): name the final seat. `alias::parse` is the one function the CLI and the reader share.
 - **Written by** `oracle alias set <label> <seat>` (the seat must have an active key), `oracle alias remove <label>`, `oracle alias list`; signed with the owner key on
   disk. `set` refuses while the room index is not built (the table is read from it, and an empty table would drop the others).
 - **Read by** the `/asks` fold and the room index. A name in a `to:` list, an @mention or an annotation's `set:to=` stands for its seat when comparing: her signed
-  receipt closes an `ask:act` to the old label, her `go` settles what was addressed to it, `/asks?seat=emmy-core` is her list (the reply says
-  `canonical: "emmy"`), and reading the lists of your own old label is reading your own (no gateway needed). Writing the record re-judges only the threads that name a
+  receipt closes an `ask:act` to the old label, her `go` settles what was addressed to it, `/asks?seat=agent-core` is her list (the reply says
+  `canonical: "agent"`), and reading the lists of your own old label is reading your own (no gateway needed). Writing the record re-judges only the threads that name a
   label it adds, moves or drops; `oracle reindex` gives the same result.
-- **Attribution is kept**: `held_by` still says `emmy-core`, as written, and a row carries `addressee_aliases: {"emmy-core": "emmy"}` beside it. Nothing already written
+- **Attribution is kept**: `held_by` still says `agent-core`, as written, and a row carries `addressee_aliases: {"agent-core": "agent"}` beside it. Nothing already written
   is changed. Removing an alias makes the name a name again, and its asks are open again.
-- **Migrating a live Oracle**: after the room-index release and `oracle reindex`, run `oracle alias set emmy-core emmy` once, as the owner.
+- **Migrating a live Oracle**: after the room-index release and `oracle reindex`, run `oracle alias set agent-core agent` once, as the owner.
 
 ## Not in scope
 
@@ -334,16 +334,16 @@ Layer 1 or 2 can derive.
 
 ## Whoever opens an ask closes it (15 Oct)
 
-Blaze, 2026-10-15: "when you pose these questions, and once they are solved either through this, when I'm replying here or
+The owner, 2026-10-15: "when you pose these questions, and once they are solved either through this, when I'm replying here or
 somewhere else, they should ping your head like they are open ask … if you've already solved that, then you need to mark
 those … we don't have something like a closed or done … everything is just open. That is the structure that we need to
 properly build."
 
 **What was wrong (15 Oct, 10:40Z).**
-- Rocky's `im_waiting_on` held 128 asks: 70 open and 58 answered but never closed.
-- Four of them were decisions to Blaze, settled hours earlier. Two had been answered in the terminal, which Oracle never
+- A seat's `im_waiting_on` held 128 asks: 70 open and 58 answered but never closed.
+- Four of them were decisions to the owner, settled hours earlier. Two had been answered in the terminal, which Oracle never
   sees.
-- The Bridge showed one of them (a 3-hour-old Slack question) at the top of Rocky's row as "newest of 10". Blaze asked
+- The Bridge showed one of them (a 3-hour-old Slack question) at the top of a seat's row as "newest of 10". The owner asked
   "how is this newest of 10".
 
 Nothing in a seat's wake told it what it had left open. The derivation (rule 3 above) closes an ask only when the
@@ -416,7 +416,7 @@ done|dropped`, with `--next` for anything that continues). A card with no event 
 
 ## Later: defer an ask, and it comes back by itself (23 Oct)
 
-Blaze, 23 Oct: "give me a option to defer things". HEY's Reply Later and Bubble Up, as
+The owner, 23 Oct: "give me a option to defer things". HEY's Reply Later and Bubble Up, as
 one more mark a seat puts on an ask to it: `later`, with the time it comes back in an `until:<epoch ms>` tag.
 
 - **Write it:** `ox react <room> <id> later --until 4h` (or `30m`, `2d`, `1w`, or epoch milliseconds; the MCP's
@@ -430,7 +430,7 @@ one more mark a seat puts on an ask to it: `later`, with the time it comes back 
 
 ## The observer seat and `done`
 
-`OBSERVER_SEATS` (code, not configuration; today `dinesh`) names the seats that read threads and write their verdict as signed annotations (`set:ask=`, `set:to=`, `set:done=`, `set:by=model`).
+`OBSERVER_SEATS` (code, not configuration; today `agent`) names the seats that read threads and write their verdict as signed annotations (`set:ask=`, `set:to=`, `set:done=`, `set:by=model`).
 
 - `set:to=` from a model addresses a message only when the model is an observer seat; any other model's `set:to` addresses nobody.
 - Precedence in the fold: the author, then a person, then the observer seat's model annotation, then any other model; newest within a tier. A classifier that runs later in the same threads therefore cannot overwrite the observer's verdict.
@@ -440,7 +440,7 @@ one more mark a seat puts on an ask to it: `later`, with the time it comes back 
 
 ## Live state keeps its head
 
-A machine that reports a status (an estate reading, a census tick) writes a new state every few minutes; only the newest is true. A state write is *live* when it carries the `live-state` tag or its owner is a machine (`MACHINE_OWNERS` in `livestate.rs`: `estate`, `hustler-book`). When a live write becomes the head of its subject and the head it replaced was live, in the same room, and named the SAME state word, the replaced observation is deleted with its search row, tags, room-index rows and source, and the room's count drops by one. A change of word stays: `running`, `running`, `failed`, `running` leaves the second `running`, the `failed` and the newest `running`. A revision that a reply or annotation points at (`re:<id>`) is kept. `oracle compact-live --room feeds --room mirror --dry-run` counts what the rule would remove from rows already there; without `--dry-run` it does it, in one transaction per room. A deletion is not signed and not recoverable.
+A machine that reports a status (an estate reading, a census tick) writes a new state every few minutes; only the newest is true. A state write is *live* when it carries the `live-state` tag or its owner is a machine (`MACHINE_OWNERS` in `livestate.rs`: `estate`, `trading-book`). When a live write becomes the head of its subject and the head it replaced was live, in the same room, and named the SAME state word, the replaced observation is deleted with its search row, tags, room-index rows and source, and the room's count drops by one. A change of word stays: `running`, `running`, `failed`, `running` leaves the second `running`, the `failed` and the newest `running`. A revision that a reply or annotation points at (`re:<id>`) is kept. `oracle compact-live --room feeds --room mirror --dry-run` counts what the rule would remove from rows already there; without `--dry-run` it does it, in one transaction per room. A deletion is not signed and not recoverable.
 
 ## Cost: one walk per change (17 Oct 2026)
 
@@ -463,5 +463,5 @@ tests `the_asks_cache_walks_once_per_change_and_never_outlives_its_windows` and 
 Every `ask:decide` row from `GET /asks`, and every decide in `GET /search` results, carries `decide`:
 `{options, recommendation?: {option, why}, choice?, chosen?}`. `options` and `recommendation` come from the signed cargo
 (b00ddf5 requires the recommendation); `choice` is the option the earliest choosing reply picked (`choice:<n>`, judged by the
-projection) and `chosen` its label. A pick or choice outside the options is not reported. The Bridge, the AXXIS inbox and
-the room draw options from this field instead of parsing cargo themselves (Blaze: "build it properly to be oracle native").
+projection) and `chosen` its label. A pick or choice outside the options is not reported. The Bridge, the web client inbox and
+the room draw options from this field instead of parsing cargo themselves (the owner: "build it properly to be oracle native").

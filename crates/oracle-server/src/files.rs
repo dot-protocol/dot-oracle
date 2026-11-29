@@ -1,4 +1,4 @@
-//! Files: bytes whose sha256 is their id (Noor, Round 68, from Blaze: "the file system, everything should happen
+//! Files: bytes whose sha256 is their id (a seat, an earlier review, from the owner: "the file system, everything should happen
 //! through Oracle"). The first layer of dot-fs living inside the Oracle.
 //!
 //! A seat puts bytes into a room; the id is `sha256:<64 hex>` of exactly those bytes, so the same bytes put twice,
@@ -11,8 +11,9 @@ use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-/// 16 MiB per file: a PNG face, a page, a dataset slice; not a video.
-pub const MAX_BYTES: usize = 16 * 1024 * 1024;
+/// 256 MiB per file: a face, a page, a dataset slice, and a film (the owner, 7 Nov 2026: "Oracle should not have a 16 MB
+/// limit"). A put is held in memory once while it is hashed; a read of a range touches only that range ([`part`]).
+pub const MAX_BYTES: usize = 256 * 1024 * 1024;
 
 pub const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS files (
@@ -77,6 +78,36 @@ pub fn parse_id(id: &str) -> Result<String> {
     }
 }
 
+/// What a `Range` header asks of a file of `len` bytes (RFC 9110 14.1.2), for `GET /files/{id}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ByteRange {
+    /// No header, another unit, several ranges (we do not split) or nonsense: serve the whole file.
+    Whole,
+    /// One range, first and last byte inclusive: serve 206.
+    Part(u64, u64),
+    /// The range lies outside the file: 416.
+    Unsatisfiable,
+}
+
+/// One byte range from a `Range` header: `bytes=a-b`, `bytes=a-` or `bytes=-n`. A film plays and seeks in a browser only
+/// when this answers (Safari and WebKit insist on ranges for video).
+pub fn byte_range(header: Option<&str>, len: u64) -> ByteRange {
+    let Some(spec) = header.and_then(|h| h.trim().strip_prefix("bytes=")) else { return ByteRange::Whole };
+    if spec.contains(',') { return ByteRange::Whole; }
+    let Some((a, b)) = spec.split_once('-') else { return ByteRange::Whole };
+    let (a, b) = (a.trim(), b.trim());
+    let parsed = if a.is_empty() {
+        match b.parse::<u64>() { Ok(0) => return ByteRange::Unsatisfiable, Ok(n) => (len.saturating_sub(n), len.saturating_sub(1)), Err(_) => return ByteRange::Whole }
+    } else {
+        let Ok(start) = a.parse::<u64>() else { return ByteRange::Whole };
+        let end = if b.is_empty() { len.saturating_sub(1) } else { match b.parse::<u64>() { Ok(e) => e.min(len.saturating_sub(1)), Err(_) => return ByteRange::Whole } };
+        (start, end)
+    };
+    let (start, end) = parsed;
+    if len == 0 || start >= len || start > end { return ByteRange::Unsatisfiable; }
+    ByteRange::Part(start, end)
+}
+
 fn content_type_ok(t: &str) -> bool {
     !t.is_empty() && t.len() <= 127 && t.bytes().all(|b| b.is_ascii_graphic() || b == b' ') && t.contains('/')
 }
@@ -137,6 +168,35 @@ pub fn bytes(s: &Store, id: &str) -> Result<(Vec<u8>, String)> {
         c.query_row("SELECT bytes, content_type FROM files WHERE sha256 = ?1", [&h], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, String>(1)?)))
             .optional()?
             .ok_or(StoreError::NotFound)
+    })
+}
+
+/// Size and content type, without reading the bytes. NotFound when the id holds nothing.
+pub fn size(s: &Store, id: &str) -> Result<(u64, String)> {
+    let h = parse_id(id)?;
+    s.with_conn(move |c| {
+        c.query_row("SELECT size, content_type FROM files WHERE sha256 = ?1", [&h], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?)))
+            .optional()?
+            .ok_or(StoreError::NotFound)
+    })
+}
+
+/// Bytes `a..=b` of a file, read in place through SQLite's incremental blob I/O, so a player seeking in a 200 MiB film
+/// costs the part it asked for, not the film. A range past the end is refused, never padded.
+pub fn part(s: &Store, id: &str, a: u64, b: u64) -> Result<Vec<u8>> {
+    let h = parse_id(id)?;
+    s.with_conn(move |c| {
+        let (rowid, size) = c
+            .query_row("SELECT rowid, size FROM files WHERE sha256 = ?1", [&h], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as u64)))
+            .optional()?
+            .ok_or(StoreError::NotFound)?;
+        if a > b || b >= size {
+            return Err(StoreError::Rejected(format!("bytes {a}-{b} are outside a file of {size} bytes")));
+        }
+        let blob = c.blob_open(rusqlite::DatabaseName::Main, "files", "bytes", rowid, true)?;
+        let mut buf = vec![0u8; (b - a + 1) as usize];
+        blob.read_at_exact(&mut buf, a as usize).map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok(buf)
     })
 }
 

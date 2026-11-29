@@ -1,5 +1,5 @@
 #!/bin/sh
-# No phone home (Blaze, 4 Nov 2026, card, task oracle.no-phone-home): the first minute
+# No phone home (the owner, 4 Nov 2026, card, task oracle.no-phone-home): the first minute
 # of a new Oracle, run where the only network is loopback, with every connect traced. Exit 0 only if no process tried
 # to reach a host the user did not configure: a connect outside 127.0.0.0/8 or ::1 fails it, and so does any DNS query
 # (port 53), because looking a name up is already reaching out. NO_PHONE_HOME_CONTROL=1 adds one outbound connect on

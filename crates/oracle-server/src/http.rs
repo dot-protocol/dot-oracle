@@ -56,6 +56,9 @@ pub struct App {
     pub folds: Arc<crate::fold_cache::FoldCache>,
     /// `GET /asks` answers, kept per question until the log changes (asks.rs `AsksCache`).
     pub asks: Arc<crate::asks::AsksCache>,
+    /// The complete claims fold, kept until a claim record changes (claims.rs `FoldCache`): the public room's quarantine and
+    /// its claims read it once per request instead of folding every claim of every room each time.
+    pub claims: Arc<crate::claims::FoldCache>,
     /// `ORACLE_CROSS_SEAT=enforce`: another seat's asks, asked and unread are refused unless the caller is a registered gateway. Anything else (the
     /// default) is audit mode: every cross-seat read is allowed and recorded with what enforcing would have done, so the flip can be checked first.
     pub cross_seat_enforce: bool,
@@ -71,6 +74,11 @@ pub struct App {
     /// short read always finds one free (`heavy`). 27 Oct 2026, live 904b963: an /asks view cost 0.85-1.3 CPU-s on an idle
     /// copy (asks-phases), was asked ~35 times a minute, and its waiters held lanes too, so /health's p95 reached 1.3 s.
     pub heavy: Arc<tokio::sync::Semaphore>,
+    /// One store lane of its own for `/health`'s two small reads (`probe`), so a liveness probe never queues behind the
+    /// views and long reads that fill `lanes`. Netops, 15 Nov 2026, on a lab copy of the live store: two /asks walks on the
+    /// heavy lanes and a 19 s /cards read on the third held /health 6.4 s, answered 40 ms after a walk let go; oracle-watch
+    /// (a 4 s deadline) logged ten outages that day.
+    pub probe: Arc<tokio::sync::Semaphore>,
     /// The last searches: (milliseconds, whether meaning search answered), newest last, for `GET /health`.
     pub search_log: Arc<std::sync::Mutex<std::collections::VecDeque<(u64, bool)>>>,
 }
@@ -121,12 +129,17 @@ impl App {
             cards: Arc::new(crate::cards::BoardCache::default()),
             folds: Arc::new(crate::fold_cache::FoldCache::default()),
             asks: Arc::new(crate::asks::AsksCache::default()),
-            cross_seat_enforce: std::env::var("ORACLE_CROSS_SEAT").is_ok_and(|v| v == "enforce"),
+            claims: Arc::new(crate::claims::FoldCache::default()),
+            // Enforced by default since v0.1.1 (the owner, 7 Nov 2026, the first of three Oracle guards): a seat reads its own
+            // lists, the owner reads anyone's, a registered gateway reads its routes, everyone else is refused. ORACLE_CROSS_SEAT=audit
+            // is the way back: let through and recorded, as before the flip (docs/ROOM-INDEX.md).
+            cross_seat_enforce: !std::env::var("ORACLE_CROSS_SEAT").is_ok_and(|v| v == "audit"),
             semantic: crate::semantic::Semantic::from_env(),
             public_rooms: Arc::new(crate::public::rooms_from_env()),
             public_gate: Arc::new(tokio::sync::Semaphore::new(4)),
             lanes: Arc::new(tokio::sync::Semaphore::new(store_lanes())),
             heavy: Arc::new(tokio::sync::Semaphore::new(store_lanes().saturating_sub(1).max(1))),
+            probe: Arc::new(tokio::sync::Semaphore::new(1)),
             search_log: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
         }
     }
@@ -183,7 +196,7 @@ fn store_lanes() -> usize {
 
 /// `blocking` for a heavy view: it first waits (async, holding no lane) for one of `App::heavy`'s permits, so heavy
 /// views never take every lane, and a request waiting for the same view's walk waits here, not inside a lane.
-/// The permit rides into the blocking closure beside the lane (Emmy's review of 6b4f1c7): a request dropped by a
+/// The permit rides into the blocking closure beside the lane (a seat's review of 6b4f1c7): a request dropped by a
 /// timeout or a closed client would otherwise free its heavy permit while its walk still runs in a lane, and repeated
 /// timeouts could again fill every lane. With ORACLE_STORE_LANES=1 there is no lane to reserve; heavy views share it.
 async fn heavy<T, F>(app: &App, f: F) -> Api<T>
@@ -191,7 +204,9 @@ where
     T: Send + 'static,
     F: FnOnce(&Store) -> Result<T, StoreError> + Send + 'static,
 {
+    let wait = crate::metrics::PhaseTimer::start(crate::metrics::Phase::HeavyWait);
     let permit = app.heavy.clone().acquire_owned().await.map_err(|e| ApiError(StoreError::Internal(e.to_string())))?;
+    drop(wait);
     blocking(app, move |s| {
         let _heavy = permit;
         f(s)
@@ -204,15 +219,37 @@ where
     T: Send + 'static,
     F: FnOnce(&Store) -> Result<T, StoreError> + Send + 'static,
 {
+    on_lane(app, &app.lanes, f).await
+}
+
+/// `blocking` on the probe's own lane (`App::probe`): for `/health` only.
+async fn probe<T, F>(app: &App, f: F) -> Api<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&Store) -> Result<T, StoreError> + Send + 'static,
+{
+    on_lane(app, &app.probe, f).await
+}
+
+async fn on_lane<T, F>(app: &App, lanes: &Arc<tokio::sync::Semaphore>, f: F) -> Api<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&Store) -> Result<T, StoreError> + Send + 'static,
+{
     let store = app.store.clone();
+    let timings = crate::metrics::current_timings();
+    let wait = crate::metrics::PhaseTimer::with(timings.clone(), crate::metrics::Phase::LaneWait);
     // The permit rides into the blocking thread and is released when the call returns.
-    let permit = app
-        .lanes
+    let permit = lanes
         .clone()
         .acquire_owned()
         .await
         .map_err(|e| ApiError(StoreError::Internal(e.to_string())))?;
+    drop(wait);
+    let queue = crate::metrics::PhaseTimer::with(timings.clone(), crate::metrics::Phase::BlockingQueue);
     tokio::task::spawn_blocking(move || {
+        drop(queue);
+        let _run = crate::metrics::PhaseTimer::with(timings, crate::metrics::Phase::Run);
         let _lane = permit;
         f(&store)
     })
@@ -276,8 +313,8 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("GET", "/health"), ("GET", "/whoami"), ("GET", "/terms"), ("GET", "/experiments"), ("POST", "/observations"), ("GET", "/chain/:author"), ("GET", "/chain/:author/head"), ("GET", "/search"), ("GET", "/types"), ("GET", "/threads"),
     ("GET", "/asks"), ("GET", "/delta"), ("GET", "/world"),
     ("GET", "/claims"), ("GET", "/cortex"), ("GET", "/cortex/node/:nid"), ("GET", "/cortex/entity/:name"), ("GET", "/cortex/law"), ("GET", "/minds"), ("GET", "/minds/:handle"), ("GET", "/answerable"), ("POST", "/extract"), ("POST", "/reflect"), ("GET", "/cortex/marks"), ("GET", "/cortex/cases"), ("GET", "/cortex/case/:n"), ("POST", "/cortex/drafts"), ("GET", "/graph"), ("GET", "/files"), ("PUT", "/files"), ("GET", "/files/:id"), ("GET", "/files/:id/meta"), ("GET", "/hallway"), ("GET", "/ask"), ("GET", "/public/search"), ("GET", "/public/obs/:id"), ("GET", "/public/obs/:id/envelope"), ("GET", "/public/register/challenge"),
-    ("POST", "/public/register"),
-    ("GET", "/public/rooms"), ("GET", "/public/room/:room"), ("GET", "/tasks"), ("GET", "/cards"), ("GET", "/rooms/:ch/messages"), ("GET", "/rooms/:ch/view"), ("GET", "/rooms/mine"), ("GET", "/rooms/:ch/state"), ("GET", "/rooms/:ch/page"), ("GET", "/rooms/:ch/map"), ("GET", "/maps"), ("GET", "/rooms/:ch/unread"), ("GET", "/asked"), ("GET", "/rooms/:ch/threads"), ("GET", "/threads/:root"), ("GET", "/observations/:id/content"), ("GET", "/observations/:id/cargo"), ("GET", "/presence"), ("GET", "/states"), ("GET", "/channels"), ("GET", "/fold"), ("POST", "/fold"), ("GET", "/keys"), ("POST", "/keys"),
+    ("POST", "/public/register"), ("GET", "/seat/token/challenge"), ("POST", "/seat/token"),
+    ("GET", "/public/rooms"), ("GET", "/public/room/:room"), ("GET", "/cards"), ("GET", "/rooms/:ch/messages"), ("GET", "/rooms/:ch/view"), ("GET", "/rooms/mine"), ("GET", "/rooms/:ch/state"), ("GET", "/rooms/:ch/page"), ("GET", "/rooms/:ch/map"), ("GET", "/maps"), ("GET", "/rooms/:ch/unread"), ("GET", "/asked"), ("GET", "/rooms/:ch/threads"), ("GET", "/threads/:root"), ("GET", "/observations/:id/content"), ("GET", "/observations/:id/cargo"), ("GET", "/presence"), ("GET", "/states"), ("GET", "/channels"), ("GET", "/fold"), ("POST", "/fold"), ("GET", "/keys"), ("POST", "/keys"),
     ("GET", "/stream"), ("POST", "/admin/import"), ("GET", "/sync/log"), ("GET", "/sync/keys"), ("POST", "/sync/push"), ("GET", "/sync/status"), ("POST", "/admin/rooms"), ("GET", "/admin/rooms"), ("GET", "/metrics/routes"),
     ("POST", "/mcp"), ("GET", "/mcp"), ("DELETE", "/mcp"), ("POST", "/mcp/"), ("GET", "/mcp/"), ("DELETE", "/mcp/"),
     ("GET", "/.well-known/oauth-authorization-server"), ("GET", "/.well-known/oauth-protected-resource"), ("GET", "/.well-known/oauth-protected-resource/*path"),
@@ -312,6 +349,7 @@ struct SearchQ {
     approved: Option<String>,
     recency: Option<f64>,
     rerank: Option<String>,
+    rescore: Option<String>,
     as_of: Option<String>,
     tag: Option<String>,
     limit: Option<i64>,
@@ -406,7 +444,7 @@ async fn search_any(
             let sem = app.semantic.clone();
             return Ok(Json(blocking(&app, move |s| crate::roomread::search_with(s, &sq, sem.as_deref())).await?));
         }
-        let body = json!({"query": query, "channel": q.channel, "kind": q.kind, "limit": q.limit, "ranker": q.ranker, "approved": q.approved, "recency": q.recency, "rerank": q.rerank, "as_of": q.as_of, "include_archived": q.include_archived});
+        let body = json!({"query": query, "channel": q.channel, "kind": q.kind, "limit": q.limit, "ranker": q.ranker, "approved": q.approved, "recency": q.recency, "rerank": q.rerank, "rescore": q.rescore, "as_of": q.as_of, "include_archived": q.include_archived});
         return search(State(app), headers, axum::body::Bytes::from(body.to_string())).await;
     }
     if let Some(terms) = q.about {
@@ -451,7 +489,11 @@ async fn threads_any(
         return thread(State(app), headers, Query(ThreadQ { id })).await;
     }
     let channel = q.channel.ok_or_else(|| missing("threads need channel= (or id=)"))?;
-    let roots = q.roots.ok_or_else(|| missing("threads need roots= (or id=)"))?;
+    // No roots named: the site's thread_roots, else the registry's one owner (site.rs); neither is an error, never "".
+    let roots = match q.roots.filter(|r| !r.trim().is_empty()) {
+        Some(r) => r,
+        None => blocking(&app, |s| crate::site::default_thread_roots(s).map(|r| r.join(",")).map_err(|e| StoreError::Rejected(e.to_string()))).await?,
+    };
     if q.view.as_deref() == Some("digest") {
         return digest(State(app), headers, Query(DigestQ { channel, roots })).await;
     }
@@ -511,7 +553,7 @@ struct CortexQ {
     source: Option<String>,
     /// marks: only those with no verdict yet.
     pending: Option<String>,
-    /// nodes: every node, drafts included, each with its approval class (the default is the Cortex: what Blaze approved).
+    /// nodes: every node, drafts included, each with its approval class (the default is the Cortex: what the owner approved).
     all: Option<String>,
     /// nodes: at most this many, in the list's own order (oracle_mcp::cortex_keep_top).
     top: Option<usize>,
@@ -519,7 +561,7 @@ struct CortexQ {
     count: Option<String>,
 }
 
-/// `GET /cortex?room=&kind=&q=&all=&top=` — the Cortex's nodes (what Blaze approved; `all=1` every node with its approval class)
+/// `GET /cortex?room=&kind=&q=&all=&top=` — the Cortex's nodes (what the owner approved; `all=1` every node with its approval class)
 /// with their live marks counted (docs/CORTEX.md); `top=n` keeps the first n of the ranked list and says how many it cut;
 /// `count=1` answers only the counts the brief prints (cortex::counts).
 async fn cortex_nodes(State(app): State<App>, headers: HeaderMap, Query(q): Query<CortexQ>) -> Api<Json<serde_json::Value>> {
@@ -614,7 +656,7 @@ struct LawQ {
     top: Option<usize>,
 }
 
-/// `GET /cortex/law?top=` — what Blaze approved as Rule, Profile or Preference, one line each, most linked first (cortex::law);
+/// `GET /cortex/law?top=` — what the owner approved as Rule, Profile or Preference, one line each, most linked first (cortex::law);
 /// every seat's brief reads it.
 async fn cortex_law(State(app): State<App>, headers: HeaderMap, Query(q): Query<LawQ>) -> Api<Json<serde_json::Value>> {
     principal(&app, &headers, Scope::Read).await?;
@@ -642,9 +684,9 @@ async fn cortex_marks(State(app): State<App>, headers: HeaderMap, Query(q): Quer
     Ok(Json(blocking(&app, move |s| crate::cortex::marks(s, q.room.as_deref(), q.source.as_deref(), pending)).await?))
 }
 
-/// Brain cases through the cortex door (Blaze, 28 Oct 2026: "give Noor the tools to read brain cases and draft marks"; "approval will
+/// Brain cases through the cortex door (the owner, 28 Oct 2026: "give a seat the tools to read brain cases and draft marks"; "approval will
 /// be by me"; oracle-mcp cases.rs). The chats live in the Time Machine's cases store on this host (`ORACLE_CASES_URL`, default
-/// http://127.0.0.1:8901); they are Blaze's own words, so only the seats in `ORACLE_CASES_SEATS` (comma separated; unset = none) read
+/// http://127.0.0.1:8901); they are the owner's own words, so only the seats in `ORACLE_CASES_SEATS` (comma separated; unset = none) read
 /// them or draft. A draft is written as the authenticated seat; nothing here approves.
 fn cases_seats() -> Vec<String> {
     std::env::var("ORACLE_CASES_SEATS").unwrap_or_default().split(',').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect()
@@ -652,7 +694,7 @@ fn cases_seats() -> Vec<String> {
 
 async fn cases_gate(app: &App, headers: &HeaderMap, need: Scope) -> Api<Principal> {
     // Brain cases are read and drafted as yourself: principal() applies x-oracle-view-as, so an unlisted admin viewing as a listed
-    // seat would pass the list (Emmy's review of 9a9c31b). View-as is refused here, before anyone is resolved.
+    // seat would pass the list (a seat's review of 9a9c31b). View-as is refused here, before anyone is resolved.
     if headers.contains_key("x-oracle-view-as") {
         return Err(ApiError(StoreError::Forbidden("brain cases are read as yourself; view-as is refused here".into())));
     }
@@ -709,16 +751,31 @@ async fn cortex_cases(State(app): State<App>, headers: HeaderMap, Query(q): Quer
 }
 
 /// `GET /cortex/case/<n>` — one chat whole: every prompt and reply, and every live mark with its review, drafts included.
-async fn cortex_case(State(app): State<App>, headers: HeaderMap, Path(n): Path<String>) -> Api<Json<serde_json::Value>> {
+#[derive(Deserialize)]
+struct CaseQ {
+    blind: Option<String>,
+}
+
+/// `?blind=1` (or `true`): the chat whole, with no mark, verdict or drafter's note, so a seat can draft a reviewed chat without
+/// having seen how it was marked (a seat's calibration against the owner's verdicts, 21 Nov 2026). The gate is the same list.
+async fn cortex_case(State(app): State<App>, headers: HeaderMap, Path(n): Path<String>, Query(q): Query<CaseQ>) -> Api<Json<serde_json::Value>> {
     cases_gate(&app, &headers, Scope::Read).await?;
     if n.is_empty() || n.len() > 64 || !n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         return Err(ApiError(StoreError::Rejected("a chat is its number or its conversation id".into())));
     }
-    Ok(Json(cases_call(format!("/api/sessions/{n}"), None).await?))
+    let mut v = cases_call(format!("/api/sessions/{n}"), None).await?;
+    if matches!(q.blind.as_deref(), Some("1") | Some("true")) {
+        if let Some(o) = v.as_object_mut() {
+            o.insert("marks".into(), serde_json::json!([]));
+            o.remove("draft_note");
+            o.insert("blind".into(), serde_json::json!(true));
+        }
+    }
+    Ok(Json(v))
 }
 
 /// `POST /cortex/drafts` — a draft mark written as the calling seat (the cases store checks the five fields, the links, and that a
-/// replaced mark is an unreviewed draft). It waits for Blaze's verdict in his page.
+/// replaced mark is an unreviewed draft). It waits for the owner's verdict in his page.
 async fn cortex_draft(State(app): State<App>, headers: HeaderMap, Json(mut body): Json<serde_json::Value>) -> Api<Json<serde_json::Value>> {
     let who = cases_gate(&app, &headers, Scope::Write).await?;
     if !body.is_object() {
@@ -737,9 +794,12 @@ struct GraphQ {
 }
 
 /// `GET /graph?view=core|cortex|seo&min=&marks=approved|all&top=` — the graph of Oracle (docs/GRAPH.md): rooms and seats, or the
-/// cortex; `marks` (default approved) says whether drafts, marks without Blaze's verdict, count and join.
+/// cortex; `marks` (default approved) says whether drafts, marks without the owner's verdict, count and join.
 async fn graph_read(State(app): State<App>, headers: HeaderMap, Query(q): Query<GraphQ>) -> Api<Json<serde_json::Value>> {
-    principal(&app, &headers, Scope::Read).await?;
+    let who = principal(&app, &headers, Scope::Read).await?;
+    // A private room the caller is not a member of is not drawn: no node, no edge to it, in any view. Read before the graph, and
+    // an unreadable table refuses the read here as everywhere.
+    let hidden = blocking(&app, move |s| Ok(crate::privaterooms::hidden_for(&s.private_rooms_table()?, &who.handle))).await?;
     let view = q.view.unwrap_or_else(|| "cortex".into());
     if !crate::graph::VIEWS.contains(&view.as_str()) {
         return Err(ApiError(StoreError::Rejected("view is core, cortex or seo".into())));
@@ -756,9 +816,10 @@ async fn graph_read(State(app): State<App>, headers: HeaderMap, Query(q): Query<
         let top = q.top.unwrap_or(120).clamp(1, 500) as usize;
         let text = tokio::task::spawn_blocking(move || std::fs::read_to_string(&path)).await.map_err(|e| ApiError(StoreError::Internal(e.to_string())))?.map_err(|e| ApiError(StoreError::Internal(format!("the word ranking is not there yet: {e}"))))?;
         let terms: serde_json::Value = serde_json::from_str(&text).map_err(|e| ApiError(StoreError::Internal(format!("terms file: {e}"))))?;
-        return Ok(Json(crate::graph::seo(&terms, top)));
+        return Ok(Json(crate::privaterooms::drop_rooms_from_graph(crate::graph::seo(&terms, top), &hidden)));
     }
-    Ok(Json(blocking(&app, move |s| if view == "core" { crate::graph::core(s, min) } else { crate::graph::cortex(s, approved_only) }).await?))
+    let v = blocking(&app, move |s| if view == "core" { crate::graph::core(s, min) } else { crate::graph::cortex(s, approved_only) }).await?;
+    Ok(Json(crate::privaterooms::drop_rooms_from_graph(v, &hidden)))
 }
 
 #[derive(Deserialize)]
@@ -779,20 +840,34 @@ async fn file_put(State(app): State<App>, headers: HeaderMap, Query(q): Query<Fi
 /// `GET /files/{id}` — the bytes, under the same grant as a room read. Served sandboxed: a file is never a page of this origin.
 async fn file_get(State(app): State<App>, headers: HeaderMap, Path(id): Path<String>) -> Api<Response> {
     principal(&app, &headers, Scope::Read).await?;
-    let (bytes, ctype) = blocking(&app, move |s| crate::files::bytes(s, &id)).await?;
-    let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
-    Ok((
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, ctype),
-            (header::HeaderName::from_static("x-content-sha256"), sha),
-            (header::CACHE_CONTROL, "private, max-age=31536000, immutable".to_string()),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
-            (header::CONTENT_SECURITY_POLICY, "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'".to_string()),
-        ],
-        bytes,
-    )
-        .into_response())
+    let (len, ctype) = {
+        let id = id.clone();
+        blocking(&app, move |s| crate::files::size(s, &id)).await?
+    };
+    // the id is the sha256 of the bytes (put checked it, size() checked its form), so it is named without a second read
+    let sha = id.strip_prefix("sha256:").unwrap_or(&id).to_ascii_lowercase();
+    let common = [
+        (header::CONTENT_TYPE, ctype),
+        (header::HeaderName::from_static("x-content-sha256"), sha),
+        (header::CACHE_CONTROL, "private, max-age=31536000, immutable".to_string()),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+        (header::CONTENT_SECURITY_POLICY, "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'".to_string()),
+        (header::ACCEPT_RANGES, "bytes".to_string()),
+    ];
+    // A film is read in ranges (docs/FILES.md): the player asks for the part it needs and seeks without the whole file,
+    // and the server reads only that part from the store.
+    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    Ok(match crate::files::byte_range(range, len) {
+        crate::files::ByteRange::Whole => {
+            let (bytes, _) = blocking(&app, move |s| crate::files::bytes(s, &id)).await?;
+            (StatusCode::OK, common, bytes).into_response()
+        }
+        crate::files::ByteRange::Unsatisfiable => (StatusCode::RANGE_NOT_SATISFIABLE, [(header::CONTENT_RANGE, format!("bytes */{len}"))]).into_response(),
+        crate::files::ByteRange::Part(a, b) => {
+            let part = blocking(&app, move |s| crate::files::part(s, &id, a, b)).await?;
+            (StatusCode::PARTIAL_CONTENT, common, [(header::CONTENT_RANGE, format!("bytes {a}-{b}/{len}"))], part).into_response()
+        }
+    })
 }
 
 /// `GET /files/{id}/meta` — size, type, the rooms it is in, the messages that cite it (`file:<hex>`).
@@ -872,7 +947,7 @@ struct DeltaQ {
     since: Option<String>,
 }
 
-/// `GET /delta?since=` — what changed for the token's seat since a point (delta.rs; Blaze, 1 Nov 2026): `since` an OBS id
+/// `GET /delta?since=` — what changed for the token's seat since a point (delta.rs; the owner, 1 Nov 2026): `since` an OBS id
 /// or code, a time (`2026-10-31T08:00`, UTC) or a span (`6h`, `2d`); absent, the seat's last RESUME. Counts over seq
 /// ranges and a few head lines; the asks half is one walk of the asks view, so it runs on a heavy lane.
 async fn delta(State(app): State<App>, headers: HeaderMap, Query(q): Query<DeltaQ>) -> Api<Json<serde_json::Value>> {
@@ -884,35 +959,6 @@ async fn delta(State(app): State<App>, headers: HeaderMap, Query(q): Query<Delta
     })
     .await?;
     Ok(Json(out))
-}
-
-#[derive(Deserialize)]
-struct TasksQ {
-    room: String,
-    seat: Option<String>,
-    state: Option<String>,
-    /// Exclusive seq cursor, the same as `/rooms/:ch/state`; absent = now.
-    as_of_seq: Option<i64>,
-}
-
-/// `GET /tasks` — a room's tasks derived from its messages (docs/ASKS-AND-EVENTS.md, "Tasks"): one row per `subject:`,
-/// its obligations, revisions, checks and verdicts, each naming the messages that set it. `room` (required), `seat` (a
-/// holder or asker), `state=open|done|cancelled|unrouted|all` (default open). Shadow: read-only, beside `/cards`.
-async fn tasks(State(app): State<App>, headers: HeaderMap, Query(q): Query<TasksQ>) -> Api<Json<serde_json::Value>> {
-    principal(&app, &headers, Scope::Read).await?;
-    let state = q.state.unwrap_or_else(|| "open".into());
-    if !matches!(state.as_str(), "open" | "done" | "cancelled" | "unrouted" | "all") {
-        return Err(missing("state must be open, done, cancelled, unrouted or all"));
-    }
-    let now = now_ms();
-    if matches!(q.as_of_seq, Some(n) if n < 1) {
-        return Err(missing("as_of_seq must be a positive exclusive seq cursor"));
-    }
-    let out = blocking(&app, move |s| crate::tasks::tasks_in(s, &q.room, q.seat.as_deref(), &state, q.as_of_seq)).await?;
-    let mut v = serde_json::to_value(&out).map_err(|e| ApiError(StoreError::Internal(e.to_string())))?;
-    v["now_ms"] = json!(now);
-    v["now"] = json!(oracle_proto::iso_ms(now));
-    Ok(Json(v))
 }
 
 #[derive(Deserialize)]
@@ -1170,7 +1216,7 @@ async fn states_any(State(app): State<App>, headers: HeaderMap, Query(q): Query<
 async fn health_all(State(app): State<App>) -> Api<Json<serde_json::Value>> {
     let now = now_ms();
     // The room index: whether the room routes will answer or say 503, and how far it has read (cheap: two keys and one max).
-    let index = blocking(&app, |s| {
+    let index = probe(&app, |s| {
         s.with_conn(|c| {
             let ready = crate::roomindex::ready(c)?;
             let through: Option<i64> = c.query_row("SELECT max(seq) FROM msg", [], |r| r.get(0))?;
@@ -1183,7 +1229,7 @@ async fn health_all(State(app): State<App>) -> Api<Json<serde_json::Value>> {
     let (at, stats) = match cached {
         Some(c) => c,
         None => {
-            let fresh = blocking(&app, |s| s.stats()).await?;
+            let fresh = probe(&app, |s| s.stats()).await?;
             let v = json!(fresh);
             if let Ok(mut c) = app.stats.lock() {
                 *c = Some((now, v.clone()));
@@ -1198,7 +1244,15 @@ async fn health_all(State(app): State<App>) -> Api<Json<serde_json::Value>> {
         "started_ms": app.metrics.started_ms(), "started": oracle_proto::iso_ms(app.metrics.started_ms()),
         "index": index, "cross_seat": if app.cross_seat_enforce { "enforce" } else { "audit" },
         "search": app.search_log.lock().map(|l| search_health(&l)).unwrap_or(serde_json::Value::Null),
+        // The quality half beside p50/p95 (a seat, 8 Nov 2026): read from the scorer's file, never recomputed live.
+        "recall": crate::recall_quality::health(&recall_quality_file(), env!("ORACLE_BUILD_COMMIT")),
     })))
+}
+
+/// `ORACLE_RECALL_QUALITY_FILE`, else `<ORACLE_HOME>/recall-quality.jsonl` (crate::recall_quality).
+fn recall_quality_file() -> std::path::PathBuf {
+    if let Some(p) = std::env::var_os("ORACLE_RECALL_QUALITY_FILE").filter(|p| !p.is_empty()) { return p.into(); }
+    std::path::PathBuf::from(std::env::var("ORACLE_HOME").unwrap_or_else(|_| ".".into())).join("recall-quality.jsonl")
 }
 
 #[derive(Deserialize)]
@@ -1235,15 +1289,16 @@ async fn fold_any(State(app): State<App>, headers: HeaderMap, Query(q): Query<Fo
 /// one of them, its own asks, `/health`, `/whoami`, and the write route (the store checks the room). Every answer is scrubbed of other
 /// rooms; everything else is refused. Unscoped seats, and requests the route itself will refuse, pass untouched.
 pub(crate) async fn seat_scope(State(app): State<App>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    // Fail closed: a policy that cannot be read is an outage, never an open door (Emmy, 22 Oct).
+    // A request with no bearer is not a seat's: the routes judge it (public reads, or a refusal). It is passed before the
+    // table is read, so a stranger's request (oracle-watch's /health) takes no store lane here.
+    if !req.headers().contains_key(header::AUTHORIZATION) {
+        return next.run(req).await;
+    }
+    // Fail closed: a policy that cannot be read is an outage, never an open door (a seat, 22 Oct).
     let table = match blocking(&app, |s| s.seat_scope_table()).await {
         Ok(t) => t,
         Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "seat scope unavailable"}))).into_response(),
     };
-    // A request with no bearer is not a seat's: the routes judge it (public reads, or a refusal).
-    if !req.headers().contains_key(header::AUTHORIZATION) {
-        return next.run(req).await;
-    }
     let Ok(who) = principal(&app, req.headers(), Scope::Read).await else { return next.run(req).await };
     // A public seat (publicseats.rs) is always scoped, to its public rooms, whether or not the owner's table names anyone. Before
     // 29 Oct 2026 an empty table, or a seat missing from it, let a public seat read every room (found live, contained the same hour).
@@ -1270,7 +1325,7 @@ pub(crate) async fn seat_scope(State(app): State<App>, req: axum::extract::Reque
     let get = method == axum::http::Method::GET;
     // A scoped seat sees raw signed records only (seatrooms::raw): every derived answer (threads, thread lists, unread, the map, asks)
     // is refused until projections are scoped at their source records (docs/ROOMS.md); its room's State keeps the foreign check, since
-    // State revisions are written in the room itself (Emmy, 22 Oct: a derived field carries no room label).
+    // State revisions are written in the room itself (a seat, 22 Oct: a derived field carries no room label).
     enum Mode { Pass, Raw, Checked }
     let mode = match (get, path.as_str()) {
         (true, "/health" | "/whoami") => Mode::Pass,
@@ -1323,6 +1378,11 @@ fn is_code(s: &str) -> bool {
 }
 
 pub(crate) async fn private_scope(State(app): State<App>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    // A request with no bearer has no seat to hide rooms from: it passed below after the table was read, and now before. The
+    // anonymous public routes enforce the private table at their source (a seat's review of 8f3b819).
+    if !req.headers().contains_key(header::AUTHORIZATION) {
+        return next.run(req).await;
+    }
     // Fail closed: a table that cannot be read is an outage, never an open door.
     let table = match blocking(&app, |s| s.private_rooms_table()).await {
         Ok(t) if !t.is_empty() => t,
@@ -1451,7 +1511,7 @@ pub fn router(app: App) -> Router {
         .route("/cortex/case/:n", get(cortex_case))
         .route("/cortex/drafts", post(cortex_draft))
         .route("/graph", get(graph_read))
-        .route("/files", get(files_list).put(file_put))
+        .route("/files", get(files_list).put(file_put).layer(DefaultBodyLimit::max(crate::files::MAX_BYTES + 1024 * 1024)))
         .route("/files/:id", get(file_get))
         .route("/files/:id/meta", get(file_meta))
         .route("/hallway", get(hallway_read))
@@ -1462,8 +1522,9 @@ pub fn router(app: App) -> Router {
         .route("/public/rooms", get(crate::public::rooms))
         .route("/public/register/challenge", get(crate::public::register_challenge))
         .route("/public/register", post(crate::public::register))
+        .route("/seat/token/challenge", get(crate::public::seat_token_challenge))
+        .route("/seat/token", post(crate::public::seat_token))
         .route("/public/room/:room", get(crate::public::room))
-        .route("/tasks", get(tasks))
         .route("/cards", get(cards))
         .route("/rooms/mine", get(crate::roomview::mine))
         .route("/rooms/:ch/view", get(crate::roomview::view))
@@ -1542,7 +1603,7 @@ struct TermsQ {
 }
 
 /// `GET /terms` — the words that matter in Oracle and the Time Machine, best first: `[word, weight, messages]`.
-/// `oracle terms` (docs/TERMS.md) writes `ORACLE_TERMS_FILE` hourly (times said x rarity; Blaze 2026-10-08: "make it available to
+/// `oracle terms` (docs/TERMS.md) writes `ORACLE_TERMS_FILE` hourly (times said x rarity; the owner 2026-10-08: "make it available to
 /// the room whenever they search Oracle"). Read on each call, so the answer is never older than the last run.
 async fn terms(State(app): State<App>, headers: HeaderMap, Query(q): Query<TermsQ>) -> Api<Json<serde_json::Value>> {
     principal(&app, &headers, Scope::Read).await?;
@@ -1565,9 +1626,12 @@ async fn terms(State(app): State<App>, headers: HeaderMap, Query(q): Query<Terms
 async fn whoami(State(app): State<App>, headers: HeaderMap) -> Api<Json<serde_json::Value>> {
     let who = principal(&app, &headers, Scope::Read).await?;
     let handle = who.handle.clone();
-    let keys = blocking(&app, move |s| s.active_keys(&handle)).await?;
+    let (keys, rooms) = blocking(&app, move |s| Ok((s.active_keys(&handle)?, whoami_rooms(s, &handle)?))).await?;
     Ok(Json(json!({
         "handle": who.handle, "scope": who.scope.as_str(),
+        // Where this seat may speak and read, so an agent that joins knows its rooms without being told in chat (the owner, 6 Nov
+        // 2026, on a seat: 'how will that seat know what channels they can send to'; 'oracle is useless if an agent cant be onboarded').
+        "rooms": rooms,
         // `pubkey` is the seat's first key; `pubkeys` is every device it may sign from.
         "pubkey": keys.first().map(|k| k.0.clone()), "role": keys.first().map(|k| k.1.clone()),
         "pubkeys": keys.iter().map(|k| k.0.clone()).collect::<Vec<_>>(),
@@ -1579,6 +1643,22 @@ async fn whoami(State(app): State<App>, headers: HeaderMap) -> Api<Json<serde_js
         "features": (["authored_ms", "prev", "cortex_count", "cortex_law", "minds", "answerable"].into_iter()
             .chain(crate::extract::configured().into_iter().flat_map(|_| ["extract", "reflect"])).collect::<Vec<_>>()),
     })))
+}
+
+/// A seat's rooms as `/whoami` says them. A scoped seat (seatrooms.rs, and every public seat) gets its lists; an ordinary seat gets
+/// `null` lists, meaning every room but the private ones it is not a member of. `private` names the private rooms it is a member of
+/// (privaterooms.rs), so a room made for it is found, never guessed.
+fn whoami_rooms(s: &crate::store::Store, handle: &str) -> crate::store::Result<serde_json::Value> {
+    let private: Vec<String> = s.private_rooms_table()?.into_iter().filter(|(_, m)| m.contains(handle)).map(|(r, _)| r).collect();
+    Ok(match s.seat_rooms_for(handle)? {
+        Some(r) => {
+            let read: Vec<&String> = r.write.iter().chain(r.read.iter().filter(|x| !r.write.contains(*x))).collect();
+            json!({"scoped": true, "write": r.write, "read": read, "private": private,
+                   "note": "this seat writes only in `write` and reads only `read`; every other room is refused"})
+        }
+        None => json!({"scoped": false, "write": null, "read": null, "private": private,
+                       "note": "this seat may write and read every room except private rooms it is not a member of"}),
+    })
 }
 
 /// A chain spans every room its author wrote in, so only the author (or an admin) reads it (docs/CHAIN.md).
@@ -1674,7 +1754,10 @@ async fn observation(
             if v.replies > 0 { map.insert("replies".into(), json!(v.replies)); }
             if let Some(b) = v.by_ms { map.insert("by_ms".into(), json!(b)); }
             if let Some(a) = &v.answered_by { map.insert("answered_by".into(), json!(a)); }
-            if v.ask.as_str() == "decide" { if let Some(d) = crate::asks::decide_view(obs.cargo.as_deref(), v.choice) { map.insert("decide".into(), d); } }
+            if matches!(v.ask.as_str(), "decide" | "act") {
+                if let Some(d) = crate::asks::decide_view(obs.cargo.as_deref(), v.choice, v.picks.as_deref()) { map.insert("decide".into(), d); }
+                else if let Some(t) = crate::asks::text_reason_of(obs.cargo.as_deref()).filter(|_| v.ask.as_str() == "act") { map.insert("text_reason".into(), json!(t)); }
+            }
             if v.overdue { map.insert("overdue".into(), json!(true)); }
             if let Some(c) = &v.classified_by { map.insert("classified_by".into(), json!(c)); }
             if v.unclassified { map.insert("unclassified".into(), json!(true)); }
@@ -1781,11 +1864,14 @@ pub fn recent_rows_folding(
         let (mut shown, mut scanned, mut before, mut folded) = (Vec::new(), 0i64, before0, 0i64);
         // A room's deciders are one lookup per request, not one per page.
         let deciders = s.room_roots(channel);
+        // A record its author, the trust root or its room's owner withdrew (crate::withdraw) is listed only when the
+        // caller asked for the archived (state=archived): the memory listings and briefs read this (member-mind's gap G1).
+        let keep_withdrawn = view.states.as_ref().is_some_and(|w| w.contains(&projection::State::Archived));
         // A bounded walk: at most ten pages, so a room that is entirely noise cannot hold a
         // request open while it reads the whole channel.
         // Always a walk, not one page: updates (annotations, marks) are judged but never listed, so a
         // page of them must not read as an empty room. The first cut walked only with state=, and
-        // #hustler read "0 recent" the moment the classifier's updates filled the newest page.
+        // #trading read "0 recent" the moment the classifier's updates filled the newest page.
         for _ in 0..10 {
             let page = s.recent_filtered(
                 channel,
@@ -1801,6 +1887,7 @@ pub fn recent_rows_folding(
             scanned += page.len() as i64;
             before = Some(page[page.len() - 1].seq);
             let ids: Vec<String> = page.iter().map(|o| o.id.clone()).collect();
+            let withdrawn = if keep_withdrawn { Default::default() } else { crate::withdraw::withdrawn_among(s, &page)? };
             let resolvers = s.resolvers_of(&ids)?;
             let mut judged: Vec<projection::Item> = page
                 .iter()
@@ -1818,6 +1905,9 @@ pub fn recent_rows_folding(
                 let Some(v) = verdicts.get(&o.id) else {
                     continue;
                 };
+                if withdrawn.contains(&o.id) {
+                    continue;
+                }
                 if !view.shows(&o.author, v.state) {
                     continue;
                 }
@@ -1843,7 +1933,7 @@ pub fn recent_rows_folding(
                     if v.replies > 0 {
                         map.insert("replies".into(), json!(v.replies));
                     }
-                    // The shape Emmy approved (2026-09-22): what was asked, by when, and the
+                    // The shape a seat approved (2026-09-22): what was asked, by when, and the
                     // claimed answer. Derived here, never trusted from the author.
                     map.insert("ask".into(), json!(v.ask.as_str()));
                     if let Some(b) = v.by_ms {
@@ -1852,9 +1942,11 @@ pub fn recent_rows_folding(
                     if let Some(a) = &v.answered_by {
                         map.insert("answered_by".into(), json!(a));
                     }
-                    if v.ask.as_str() == "decide" {
-                        if let Some(d) = crate::asks::decide_view(o.cargo.as_deref(), v.choice) {
+                    if matches!(v.ask.as_str(), "decide" | "act") {
+                        if let Some(d) = crate::asks::decide_view(o.cargo.as_deref(), v.choice, v.picks.as_deref()) {
                             map.insert("decide".into(), d);
+                        } else if let Some(t) = crate::asks::text_reason_of(o.cargo.as_deref()).filter(|_| v.ask.as_str() == "act") {
+                            map.insert("text_reason".into(), json!(t));
                         }
                     }
                     if v.overdue {
@@ -1887,7 +1979,7 @@ pub fn recent_rows_folding(
                 shown.push(row);
                 if shown.len() as i64 >= limit {
                     // The cursor is the last row RETURNED, not the last row scanned: rows of this page
-                    // after it were never shown, and `before` is exclusive (Emmy, 2026-10-03: a 500-row
+                    // after it were never shown, and `before` is exclusive (a seat, 2026-10-03: a 500-row
                     // page scanned 1334 and handed back a cursor 327 rows past what it returned).
                     return Ok((shown, scanned, Some(o.seq), folded));
                 }
@@ -1924,6 +2016,9 @@ async fn recent(
     // A message naming a subject whose state moved after it says so (roomread::mark_stale).
     let mut shown = shown;
     let shown = blocking(&app, move |s| crate::roomread::mark_stale(s, &mut shown).map(|_| shown)).await?;
+    // Every listed row says how far it is verified (docs/ROOM-INDEX.md "Standing"): the kernel fills a room from this listing.
+    let mut shown = shown;
+    let shown = blocking(&app, move |s| crate::roomread::mark_standing(s, &mut shown).map(|_| shown)).await?;
     let mut out = json!({
         "count": shown.len(), "items": shown, "scanned": scanned,
         "next_before": next.filter(|_| !shown.is_empty() || scanned > 0),
@@ -2264,7 +2359,7 @@ async fn threads(
             let unlinked = after.iter().filter(|o| !members.iter().any(|m| m.id == o.id)).count();
             let (outcome, summary) = (excerpt(&card.recommendation, &members), excerpt(&card.summary, &members));
             // The root's items (declared by its author or any seat's annotation, moved by replies): what an agent
-            // answering the thread must see, or its answer moves nothing (Blaze, 2026-10-01: 23 replies, no row moved).
+            // answering the thread must see, or its answer moves nothing (the owner, 2026-10-01: 23 replies, no row moved).
             let root_items = verdicts.get(root.id.as_str()).map(|v| v.items.clone()).unwrap_or_default();
             let mut row = json!({"root": root, "state": state_of(&root.id).as_str(), "card": card, "outcome": outcome, "summary": summary, "items": root_items,
                 "floor": projection::floor_of(&root.tags, &root.content),
@@ -2488,7 +2583,7 @@ async fn digest(
             .into_iter()
             .map(|(f, c)| json!({"fl": f, "wait": c[0], "act": c[1], "ans": c[2], "quiet": c[3]}))
             .collect();
-        Ok(json!({"room": q.channel, "as_of_ms": now, "threads": considered, "of": roots.len(),
+        Ok(json!({"room": q.channel, "as_of_ms": now, "roots": authors, "threads": considered, "of": roots.len(),
             "floors": floors, "needs": waiting, "needs_of": total_waiting}))
     })
     .await?;
@@ -2604,6 +2699,8 @@ struct SearchBody {
     include_archived: Option<bool>,
     /// `off` keeps the fused order instead of the cross-encoder's (store::Tuning::rerank), for measured A/B.
     rerank: Option<String>,
+    /// `lexical` (or `lexical-nos`) re-scores the first 100 candidates by how much of the query each holds (store/rescore.rs).
+    rescore: Option<String>,
     /// As of a moment (oracle_proto::parse_when): what was on record then, and what held then (docs/SEARCH.md "Valid in time").
     as_of: Option<String>,
 }
@@ -2628,7 +2725,7 @@ async fn search(
                 let v = s.strength(&b.query, b.channel.as_deref(), day_ago, sem.as_deref());
                 (v, t.elapsed().as_millis() as u64)
             });
-            crate::store::SEARCH_TUNING.with(|t| *t.borrow_mut() = crate::store::Tuning::parse(b.approved.as_deref(), b.recency).with_rerank(b.rerank.as_deref()).with_as_of(b.as_of.as_deref().and_then(oracle_proto::parse_when)));
+            crate::store::SEARCH_TUNING.with(|t| *t.borrow_mut() = crate::store::Tuning::parse(b.approved.as_deref(), b.recency).with_rerank(b.rerank.as_deref()).with_rescore(b.rescore.as_deref()).with_as_of(b.as_of.as_deref().and_then(oracle_proto::parse_when)));
             let found = s.search_in(
                 &b.query,
                 b.channel.as_deref(),
@@ -2642,9 +2739,16 @@ async fn search(
             (found, strength, ms)
         });
         let (mut hits, engine) = found?;
+        // A pointer brings its canonical record (a seat, 26 Nov 2026). Authenticated recall only: the public room page
+        // (public.rs) never follows refs out of its room.
+        let t = std::time::Instant::now();
+        let cap = b.limit.unwrap_or(10).clamp(1, 100) as usize;
+        s.follow_refs(&mut hits, include_archived, cap)?;
+        let follow_ms = t.elapsed().as_millis() as u64;
         let strength = strength?;
         let mut timing: Vec<(&'static str, u64)> = crate::store::SEARCH_LAPS.with(|t| std::mem::take(&mut *t.borrow_mut()));
         timing.push(("strength (beside)", strength_ms));
+        timing.push(("follow-refs", follow_ms));
         let t = std::time::Instant::now();
         let not_considered = if include_archived { None } else { Some(s.not_considered()?).filter(|(rooms, _)| *rooms > 0) };
         timing.push(("not-considered", t.elapsed().as_millis() as u64));
@@ -2665,7 +2769,7 @@ async fn search(
         log.push_back((started.elapsed().as_millis() as u64, answered));
     }
     let prior = crate::store::Store::prior(&strength);
-    // The floor, said plainly for every reader (Round 50 ask 6; `ox eval` counts it): the nearest hits still follow.
+    // The floor, said plainly for every reader (an earlier review; `ox eval` counts it): the nearest hits still follow.
     let no_prior = prior["verdict"] == "none";
     // Stage by stage, where this search spent its time (docs/SEARCH.md "Measured in use").
     let mut timing_ms = serde_json::Map::new();
@@ -2958,7 +3062,7 @@ async fn stream(State(app): State<App>, headers: HeaderMap, Query(q): Query<Stre
         .filter(|o| !hidden.contains(&o.channel))
         .map(|o| Ok(observation_event(o.seq, &serde_json::to_string(o).unwrap_or_default())))
         .collect();
-    // The policy is read again for every live record (Emmy's review of 3c3bdae): a subscriber already open when a room turns private,
+    // The policy is read again for every live record (a seat's review of 3c3bdae): a subscriber already open when a room turns private,
     // or when its seat leaves the members, stops receiving it at once. An unreadable table drops the record (fail closed).
     let live_store = app.store.clone();
     let live_who = who.handle.clone();
@@ -3047,5 +3151,39 @@ mod search_health_tests {
         let h = search_health(&log);
         assert_eq!((h["searches"].clone(), h["p50_ms"].clone(), h["p95_ms"].clone(), h["max_ms"].clone()), (json!(100), json!(510), json!(950), json!(1000)));
         assert_eq!(h["keyword_fallbacks"], 10);
+    }
+}
+
+#[cfg(test)]
+mod abandoned_route_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dropping_a_request_waiting_for_heavy_capacity_records_abandonment_and_wait() {
+        let app = App::new(Store::memory().unwrap());
+        let held = app.heavy.clone().try_acquire_many_owned(app.heavy.available_permits() as u32).unwrap();
+        let request = crate::metrics::observe(app.metrics.clone(), "GET".into(), "/asks".into(), None, async {
+            assert!(heavy(&app, |_| Ok(())).await.is_ok());
+            StatusCode::OK.into_response()
+        });
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(150), request).await.is_err());
+        let snapshot = app.metrics.snapshot(&[("GET", "/asks")], now_ms());
+        let row = &snapshot["routes"][0];
+        assert_eq!(row["abandoned"], 1, "cancelled request must not disappear: {row}");
+        assert_eq!(row["calls"], 1);
+        assert_eq!(row["client_errors"], 0);
+        assert_eq!(row["server_errors"], 0);
+        assert!(row["phases"]["heavy_wait"]["p95_ms"].as_u64().unwrap() >= 100);
+        assert_eq!(row["phases"]["run"]["operations"], 0);
+        drop(held);
+        crate::metrics::observe(app.metrics.clone(), "GET".into(), "/asks".into(), None, async {
+            assert!(heavy(&app, |_| Ok(())).await.is_ok());
+            StatusCode::OK.into_response()
+        }).await;
+        let snapshot = app.metrics.snapshot(&[], now_ms());
+        let row = &snapshot["routes"][0];
+        assert_eq!(row["calls"], 2, "completion is recorded exactly once");
+        assert_eq!(row["abandoned"], 1);
+        assert_eq!(row["phases"]["heavy_wait"]["samples"], 2);
     }
 }

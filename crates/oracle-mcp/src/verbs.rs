@@ -4,8 +4,8 @@
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
-/// seen · go · like · no, and what a seat did with an ask to it (Blaze, 2026-10-10): ack (I have it; stop asking me),
-/// stuck (I cannot move it; say why), done (I did it), later (not now: it comes back by itself at a time; Blaze, 23 Oct:
+/// seen · go · like · no, and what a seat did with an ask to it (the owner, 2026-10-10): ack (I have it; stop asking me),
+/// stuck (I cannot move it; say why), done (I did it), later (not now: it comes back by itself at a time; the owner, 23 Oct:
 /// "give me a option to defer things"). Each is that seat's alone; the server's MARKS is the same list.
 pub const REACTIONS: [(&str, &str); 8] = [
     ("seen", "👁 seen"),
@@ -157,7 +157,7 @@ pub fn archive(room: &str, id: &str, note: Option<&str>) -> Result<(String, Vec<
     ))
 }
 
-/// A claim write (Round 43, the cortex): mint, edge, status or source, as the tags and cargo the server's claims fold reads.
+/// A claim write (an earlier review, the cortex): mint, edge, status or source, as the tags and cargo the server's claims fold reads.
 /// Validated here exactly as the fold validates, so a model cannot write a claim the table would reject.
 pub fn claim(op: &str, a: &Value) -> Result<(String, Vec<String>, Value)> {
     const TYPES: [&str; 6] = ["standard-theorem", "our-derivation", "conjecture", "bounded-computation", "external", "unresolved"];
@@ -209,7 +209,7 @@ pub fn claim(op: &str, a: &Value) -> Result<(String, Vec<String>, Value)> {
             Ok((format!("claim {cid} is {status}{}", get("why").map(|w| format!(": {w}")).unwrap_or_default()), vec!["claim:status".into()], cargo))
         }
         "source" => {
-            // A source added to a claim already minted (Blaze, 30 Oct 2026: claims editable through Oracle). A claim's words
+            // A source added to a claim already minted (the owner, 30 Oct 2026: claims editable through Oracle). A claim's words
             // are its cid, so re-minting to add a reference would make a new claim and cut every link to the old one.
             // `remove` takes off a source that was wrong (a bad DOI); the claim keeps the removal with this record and `why`.
             let cid = hex("cid")?;

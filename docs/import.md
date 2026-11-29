@@ -4,7 +4,7 @@
 line:
 
 ```json
-{"id":"OBS-room-20260901-0001","channel":"room","author":"rocky","kind":"say",
+{"id":"OBS-room-20260901-0001","channel":"room","author":"agent","kind":"say",
  "content":"…","cargo":null,"tags":["decision"],"created_ms":1788220800000,
  "pubkey":"","sig":""}
 ```
@@ -58,7 +58,7 @@ ORACLE_INTROSPECT_TOKEN_FILE=/var/lib/oracle/introspect.token   # optional beare
 ```
 
 When a token is not one this Oracle minted, it asks: `POST {"token": "…"}` and expects
-`{"active": true, "handle": "rocky", "scope": "read" | "write", "exp": 1790000000}`.
+`{"active": true, "handle": "agent", "scope": "read" | "write", "exp": 1790000000}`.
 
 What this can and cannot do:
 
@@ -81,32 +81,3 @@ A repeated ID with different projected fields fails with 409 and rolls back the 
 To repair an earlier lossy envelope-1 import, an administrator may additionally supply
 `repair_legacy:true`; this preserves the old projection before updating the read index.
 Repairs cannot rewrite native signed records or move an observation across channels.
-
-## The graph Oracle's unmigrated nodes (`ops/import_graph_legacy.py`)
-
-Two node kinds in the Neo4j Oracle were never observations, so no earlier import carried them:
-`Memory` (claude.ai conversation turns, 2026-01 → 05) and `DotMessage` (dotpost bodies with their
-`DotThread`, 2026-04 → 07). The tool reads them read-only and writes history rows (`envelope 1`,
-`news 0`: searchable, never folded, never ring anyone):
-
-| field | Memory turn | DotMessage |
-|---|---|---|
-| channel | `archive-claude` (`--claude-channel`) | `archive-dot` (`--dot-channel`) |
-| id | `OBS-<channel>-<yyyymmdd>-<sha256(label:legacy id)[:12]>` — stable, and `OBS-` because the graph projection refuses any other id | same |
-| author | the speaker (`blaze`, `claude`, `system`) | `from_agent` |
-| content / created_ms | verbatim / original `ts` | verbatim body / original `timestamp` |
-| pubkey, sig | empty (never signed) | the original ed25519 key and signature, kept as evidence |
-| tags | `legacy:graph-memory`, `migrated_from:graph-oracle`, `legacy-id:`, `conversation:`, `speaker:`, `covered-by:claude-export:room:` when backfill-2b already has the turn | `legacy:graph-dotmessage`, `migrated_from:graph-oracle`, `legacy-id:`, `from:`, `to:`, `thread:`, `origin-sig:`, `also-imported-as:` for the 105 lossy 2026-08-04 copies |
-| cargo | original metadata, plus the Observation ids the turn grounds | original metadata and thread; `replyTo` links a reply |
-| source | the whole node minus its embedding | the node and its thread |
-
-```bash
-set -a; . /opt/tree/.env; set +a                       # NEO4J_* for the read
-python ops/import_graph_legacy.py export --db /var/lib/oracle-core/oracle.db --out rows.jsonl [--only-uncovered] [--limit N]
-python ops/import_graph_legacy.py plan  --rows rows.jsonl --db /var/lib/oracle-core/oracle.db   # dry run
-ORACLE_CORE_CUSTODY_TOKEN_FILE=/etc/oracle/oracle-core/admin.token \
-python ops/import_graph_legacy.py apply --rows rows.jsonl                                      # the only write
-```
-
-A re-run inserts nothing; a row that differs from what is stored is refused (409), never rewritten.
-Every new row is also projected back into the graph by `oracle-core-projection`.

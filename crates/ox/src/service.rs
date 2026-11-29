@@ -12,7 +12,7 @@
 //! Trust, stated plainly: the socket is 0600 inside a 0700 directory, so only this OS user reaches it, and each
 //! seat's capabilities are 0600 files in that seat's own home. That separates seats from each other and from
 //! other users; it does not defend against a hostile process already running as the same user with read access
-//! to a seat's home (Emmy).
+//! to a seat's home (a seat).
 
 use super::{now_ms, write_durable, Ox, Sent};
 use anyhow::{anyhow, bail, Context, Result};
@@ -373,7 +373,7 @@ impl Service {
                 Ok(json!({"value": v}))
             }
             // The footer's read, executed here under the caller's remaining budget: one attempt on the live
-            // address, no retry, no fallback walk (Emmy: a plain `get` on the
+            // address, no retry, no fallback walk (a seat: a plain `get` on the
             // service side kept retrying and fanning out after the caller had given up). An older service that
             // lacks this op answers "unknown op", which the caller reads as unavailable.
             "advisory_get" => {
@@ -608,7 +608,7 @@ impl Service {
                 }
             };
             // Fault injection, debug builds only: what a client sees when a write was done and its reply was lost,
-            // garbled or late (Emmy, PR 54 review).
+            // garbled or late (a seat, PR 54 review).
             if is_write && reply["ok"] == true {
                 if fault("drop-reply-after-write") {
                     break Ok(());

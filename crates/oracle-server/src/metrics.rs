@@ -12,16 +12,63 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::Instant,
 };
 
 /// Latency samples kept per route; percentiles are over the most recent WINDOW calls.
 const WINDOW: usize = 512;
 
+/// Request-local helper timings. The blocking closure gets an explicit clone: Tokio task
+/// locals do not propagate into spawn_blocking. No request data is captured here.
+#[derive(Clone, Copy)]
+pub(crate) enum Phase { HeavyWait, LaneWait, BlockingQueue, Run }
+const PHASES: [&str; 4] = ["heavy_wait", "lane_wait", "blocking_queue", "run"];
+#[derive(Default, Clone)]
+pub(crate) struct Timings { nanos: [u64; 4], operations: [u64; 4] }
+tokio::task_local! { static TIMINGS: Arc<Mutex<Timings>>; }
+
+pub(crate) fn current_timings() -> Option<Arc<Mutex<Timings>>> {
+    TIMINGS.try_with(Arc::clone).ok()
+}
+pub(crate) struct PhaseTimer {
+    timings: Option<Arc<Mutex<Timings>>>, phase: Phase, start: Instant,
+}
+impl PhaseTimer {
+    pub(crate) fn start(phase: Phase) -> Self { Self::with(current_timings(), phase) }
+    pub(crate) fn with(timings: Option<Arc<Mutex<Timings>>>, phase: Phase) -> Self {
+        Self { timings, phase, start: Instant::now() }
+    }
+}
+impl Drop for PhaseTimer {
+    fn drop(&mut self) {
+        if let Some(t) = &self.timings {
+            if let Ok(mut t) = t.lock() {
+                let i = self.phase as usize;
+                t.nanos[i] = t.nanos[i].saturating_add(self.start.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+                t.operations[i] = t.operations[i].saturating_add(1);
+            }
+        }
+    }
+}
+#[derive(Default)]
+struct PhaseStat { operations: u64, recent: VecDeque<u32> }
+impl PhaseStat {
+    fn snapshot(&self) -> Value {
+        let mut sorted: Vec<u32> = self.recent.iter().copied().collect();
+        sorted.sort_unstable();
+        json!({"operations": self.operations, "samples": sorted.len(),
+            "p50_ms": (!sorted.is_empty()).then(|| percentile(&sorted, 0.5)),
+            "p95_ms": (!sorted.is_empty()).then(|| percentile(&sorted, 0.95)),
+            "max_ms": sorted.last()})
+    }
+}
+
 #[derive(Default)]
 struct Stat {
     calls: u64,
+    abandoned: u64,
+    phases: [PhaseStat; 4],
     client_errors: u64,
     server_errors: u64,
     recent: VecDeque<u32>,
@@ -34,7 +81,7 @@ pub struct Metrics {
     routes: Mutex<HashMap<(String, String), Stat>>,
     handles: Mutex<HashMap<[u8; 8], String>>,
     /// Each seat's last authenticated request: (when, calls since start, which route). The heartbeat behind
-    /// `GET /presence` (Blaze, 2026-09-29: "which agent is working, which is not … who takes on their responsibility").
+    /// `GET /presence` (the owner, 2026-09-29: "which agent is working, which is not … who takes on their responsibility").
     seen: Mutex<HashMap<String, (i64, u64, String)>>,
 }
 
@@ -90,12 +137,17 @@ impl Metrics {
     }
 
     pub fn record(&self, method: &str, path: &str, status: u16, ms: u32, caller: Option<String>, now_ms: i64) {
+        self.record_outcome(method, path, Some(status), ms, caller, now_ms);
+    }
+
+    fn record_outcome(&self, method: &str, path: &str, status: Option<u16>, ms: u32, caller: Option<String>, now_ms: i64) {
         let Ok(mut routes) = self.routes.lock() else { return };
         let stat = routes.entry((method.to_string(), path.to_string())).or_default();
         stat.calls += 1;
         match status {
-            400..=499 => stat.client_errors += 1,
-            500..=599 => stat.server_errors += 1,
+            None => stat.abandoned += 1,
+            Some(400..=499) => stat.client_errors += 1,
+            Some(500..=599) => stat.server_errors += 1,
             _ => {}
         }
         if stat.recent.len() == WINDOW {
@@ -104,13 +156,24 @@ impl Metrics {
         stat.recent.push_back(ms);
         stat.last_ms = now_ms;
         // 401 means it did not authenticate: the caller is only the handle this token had before it stopped working.
-        if let (Some(h), true) = (caller.as_deref(), status != 401) {
+        if let (Some(h), true) = (caller.as_deref(), status.is_some_and(|s| s != 401)) {
             if let Ok(mut seen) = self.seen.lock() {
                 let e = seen.entry(h.to_string()).or_insert((0, 0, String::new()));
                 *e = (now_ms, e.1 + 1, format!("{method} {path}"));
             }
         }
         *stat.callers.entry(caller.unwrap_or_else(|| "anonymous".into())).or_default() += 1;
+    }
+
+    fn record_phases(&self, method: &str, path: &str, timings: &Timings) {
+        let Ok(mut routes) = self.routes.lock() else { return };
+        let stat = routes.entry((method.to_owned(), path.to_owned())).or_default();
+        for (i, phase) in stat.phases.iter_mut().enumerate() {
+            if timings.operations[i] == 0 { continue; }
+            phase.operations = phase.operations.saturating_add(timings.operations[i]);
+            if phase.recent.len() == WINDOW { phase.recent.pop_front(); }
+            phase.recent.push_back((timings.nanos[i] / 1_000_000).min(u32::MAX as u64) as u32);
+        }
     }
 
     /// Every registered seat with its liveness, then any other handle that called. `seats` is (handle, retired).
@@ -164,7 +227,8 @@ impl Metrics {
                     callers.sort_by(|a, b| b.1.cmp(a.1));
                     json!({
                         "method": method, "path": path, "calls": s.calls,
-                        "client_errors": s.client_errors, "server_errors": s.server_errors,
+                        "phases": PHASES.iter().enumerate().map(|(i, name)| (name.to_string(), s.phases[i].snapshot())).collect::<serde_json::Map<String, Value>>(),
+                        "client_errors": s.client_errors, "server_errors": s.server_errors, "abandoned": s.abandoned,
                         "p50_ms": percentile(&sorted, 0.5), "p95_ms": percentile(&sorted, 0.95),
                         "max_ms": sorted.last().copied().unwrap_or(0), "last_ms": s.last_ms,
                         "callers": callers.into_iter().map(|(h, n)| json!({"handle": h, "calls": n})).collect::<Vec<_>>(),
@@ -188,17 +252,71 @@ pub async fn track(State(app): State<crate::http::App>, req: Request, next: Next
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(token_key);
-    let started = Instant::now();
-    let response = next.run(req).await;
-    let ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
-    let caller = key.and_then(|k| app.metrics.handle_for(k));
-    app.metrics.record(&method, &path, response.status().as_u16(), ms, caller, crate::http::now_ms());
+    observe(app.metrics, method, path, key, next.run(req)).await
+}
+
+/// Dropping this scope records exactly once, with no invented HTTP response status.
+struct RouteGuard {
+    metrics: Arc<Metrics>, method: String, path: String, key: Option<[u8; 8]>,
+    start: Instant, timings: Arc<Mutex<Timings>>, status: Option<u16>,
+}
+impl Drop for RouteGuard {
+    fn drop(&mut self) {
+        let ms = self.start.elapsed().as_millis().min(u32::MAX as u128) as u32;
+        let caller = self.key.and_then(|k| self.metrics.handle_for(k));
+        self.metrics.record_outcome(&self.method, &self.path, self.status, ms, caller, crate::http::now_ms());
+        if let Ok(t) = self.timings.lock() { self.metrics.record_phases(&self.method, &self.path, &t); }
+    }
+}
+
+pub(crate) async fn observe(metrics: Arc<Metrics>, method: String, path: String, key: Option<[u8; 8]>, future: impl std::future::Future<Output = Response>) -> Response {
+    let timings = Arc::new(Mutex::new(Timings::default()));
+    let mut guard = RouteGuard { metrics, method, path, key, start: Instant::now(), timings: timings.clone(), status: None };
+    let response = TIMINGS.scope(timings, future).await;
+    guard.status = Some(response.status().as_u16());
     response
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase_samples_are_bounded_request_sums_and_unused_is_unknown() {
+        let m = Metrics::new(0);
+        for i in 0..600 {
+            let t = Timings { nanos: [0, i * 1_000_000, 0, 0], operations: [0, 2, 0, 0] };
+            m.record_phases("GET", "/fold", &t);
+        }
+        let snap = m.snapshot(&[], 1);
+        let p = &snap["routes"][0]["phases"];
+        assert_eq!(p["lane_wait"]["operations"], 1200);
+        assert_eq!(p["lane_wait"]["samples"], 512);
+        assert_eq!(p["lane_wait"]["max_ms"], 599);
+        assert_eq!(p["lane_wait"]["p50_ms"], 344);
+        assert_eq!(p["heavy_wait"]["samples"], 0);
+        assert!(p["heavy_wait"]["p95_ms"].is_null());
+    }
+
+    #[tokio::test]
+    async fn concurrent_task_scopes_keep_their_own_blocking_timings() {
+        let a = Arc::new(Mutex::new(Timings::default()));
+        let b = Arc::new(Mutex::new(Timings::default()));
+        tokio::join!(
+            TIMINGS.scope(a.clone(), async {
+                let t = PhaseTimer::start(Phase::HeavyWait);
+                tokio::task::yield_now().await;
+                drop(t);
+            }),
+            TIMINGS.scope(b.clone(), async {
+                let t = current_timings();
+                tokio::task::spawn_blocking(move || { let _run = PhaseTimer::with(t, Phase::Run); }).await.unwrap();
+            })
+        );
+        assert_eq!(a.lock().unwrap().operations, [1, 0, 0, 0]);
+        assert_eq!(b.lock().unwrap().operations, [0, 0, 0, 1]);
+        assert!(current_timings().is_none());
+    }
 
     #[test]
     fn counts_errors_percentiles_and_callers() {

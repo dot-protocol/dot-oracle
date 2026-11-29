@@ -2,7 +2,7 @@
 //!
 //! When a token is not one this Oracle minted, and an introspection endpoint is configured,
 //! the server asks it (RFC 7662 in spirit): `POST {"token": "…"}` →
-//! `{"active": true, "handle": "rocky", "scope": "write", "exp": 1790000000}`.
+//! `{"active": true, "handle": "agent", "scope": "write", "exp": 1790000000}`.
 //!
 //! The answer can only ever name a seat that is active HERE, and can only grant `read` or
 //! `write` — never `admin`. A signature is still required for every write, so an introspected

@@ -155,7 +155,7 @@ impl Reranker {
 }
 
 /// The model's one worker: takes every request waiting, embeds their short texts together in passes of up to
-/// BATCH_MAX and each long one alone, and answers each request (2026-10-10: Grok searched in bursts of three a second
+/// BATCH_MAX and each long one alone, and answers each request (2026-10-10: a seat searched in bursts of three a second
 /// and requests served one at a time queued past Oracle's 2.5 s budget; 34 of 96 searches fell back to keyword).
 fn worker(e: Arc<Embedder>, rx: std::sync::mpsc::Receiver<Job>) {
     while let Ok(first) = rx.recv() {

@@ -1,7 +1,7 @@
 //! The recall scoreboard (docs/RECALL-SCOREBOARD.md): the instrument that measures recall, proven on itself before any
 //! change to `/search` counts as a fix. A signed PIN in #oracle freezes the gold set's hash, the store's sequence cutoff,
 //! the arms, the metrics and the seed; `oracle scoreboard --pin <id>` refuses to run unless everything matches and the
-//! pin's signer is trusted (Grok's BUGS learnings). Stage 1 arms are the instrument:
+//! pin's signer is trusted (a seat's BUGS learnings). Stage 1 arms are the instrument:
 //! `bm25` (today's `/search`), `aa` (the same run twice: its two tables must agree) and `shuffled` (the gold's truth
 //! rotated to the next question: the negative control). Every framing is a row; an error is a row with its reason.
 use crate::semantic::Semantic;
@@ -86,7 +86,7 @@ pub fn merge_order(order: &[String], cands: &[Cand], want: usize) -> Vec<String>
     out
 }
 
-/// Claude through the AXXIS vault's `anthropic` capability, over its unix socket, with a scoped token (never printed).
+/// Claude through the web client vault's `anthropic` capability, over its unix socket, with a scoped token (never printed).
 pub struct VaultRerank {
     pub socket: String,
     pub token: String,
@@ -157,7 +157,7 @@ fn words(t: &str) -> Vec<String> {
     t.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect()
 }
 
-/// Emmy's leakage gate: a framing whose words already stand in a record, in order,
+/// A seat's leakage gate: a framing whose words already stand in a record, in order,
 /// is found by copying, not by search. Each framing as a phrase on the content column of the full-text index (porter
 /// stems, so a little looser than exact); up to 20 ids each. Framings of under four words are listed apart: a short
 /// keyword query is meant to be found verbatim.
@@ -192,7 +192,7 @@ pub fn leaks(s: &Store, gold: &[Question]) -> anyhow::Result<Value> {
     Ok(json!({"framings_checked": checked, "found_verbatim": long, "short_queries_found": short}))
 }
 
-/// Emmy's gate: pairs of questions across `dev` and `test` that share a truth id, or whose framings share at least half
+/// A seat's gate: pairs of questions across `dev` and `test` that share a truth id, or whose framings share at least half
 /// their words (Jaccard over words of three letters or more), so a choice tuned on dev is not tested on its twin.
 pub fn near_duplicates(gold: &[Question]) -> Vec<Value> {
     let bag = |q: &Question| -> HashSet<String> { q.framings.iter().flat_map(|f| words(f)).filter(|w| w.len() >= 3).collect() };
@@ -211,7 +211,7 @@ pub fn near_duplicates(gold: &[Question]) -> Vec<Value> {
     out
 }
 
-/// What a run of the rerank arms sent out (Emmy): for every framing the run would
+/// What a run of the rerank arms sent out (a seat): for every framing the run would
 /// score (the split's questions with a positive at the cutoff), `live`'s top `candidates` as the arm built them, each
 /// sent once per rerank arm named. Ids, rooms and counts only, never text; no reranker is called.
 pub fn egress_inventory(s: &Store, sem: Option<&Semantic>, gold: &[Question], pin: &Pin, split: Option<&str>, rerank_arms: usize) -> anyhow::Result<Value> {
@@ -289,19 +289,23 @@ pub fn file_sha256(path: &str) -> anyhow::Result<String> {
     Ok(hex::encode(h.finalize()))
 }
 
-/// The fixed text whose query vector pins the embedder (Emmy): the vectors are frozen
+/// The fixed text whose query vector pins the embedder (a seat): the vectors are frozen
 /// in the snapshot, but each framing is embedded by a service at run time.
-pub const PROBE: &str = "oracle scoreboard probe: what did Blaze decide about the bridge";
+/// The site's `scoreboard_probe` (site.rs), else [`crate::site::DEFAULT_PROBE`]. A home whose pins were made with another
+/// text sets that text in its site file, or its pins no longer match.
+pub fn probe_text() -> String {
+    crate::site::current().scoreboard_probe.clone().unwrap_or_else(|| crate::site::DEFAULT_PROBE.to_owned())
+}
 
 /// The probe's query vector as a sha256 of its little-endian f32 bytes, and its dimension.
 pub fn probe(sem: &Semantic) -> anyhow::Result<(String, usize)> {
-    let v = sem.query_vector(PROBE).map_err(|e| anyhow::anyhow!("refused: the probe could not be embedded: {e}"))?;
+    let v = sem.query_vector(&probe_text()).map_err(|e| anyhow::anyhow!("refused: the probe could not be embedded: {e}"))?;
     let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
     Ok((oracle_proto::sha_hex(&bytes), v.len()))
 }
 
 /// The files a run reads, hashed before the store is opened (opening may checkpoint): the run refuses unless they are
-/// the pin's snapshot (Emmy: one frozen store and its matching vector index).
+/// the pin's snapshot (a seat: one frozen store and its matching vector index).
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
     pub store_sha256: Option<String>,
@@ -581,7 +585,7 @@ pub fn run(s: &Store, setup: &Setup) -> anyhow::Result<Value> {
     if sha != pin.gold_sha256 {
         anyhow::bail!("refused: the gold file's sha256 {sha} is not the pin's {}", pin.gold_sha256);
     }
-    // Emmy's gate: dev/test twins are listed whatever half runs (they are a property of the file).
+    // A seat's gate: dev/test twins are listed whatever half runs (they are a property of the file).
     let twins = if gold.iter().any(|q| q.split.is_some()) { near_duplicates(gold) } else { vec![] };
     // One half of the file (section 2d). The hash above and the pin's positive count still cover the whole file; the
     // half must itself hold at least MIN_POSITIVES.
@@ -638,7 +642,7 @@ pub fn run(s: &Store, setup: &Setup) -> anyhow::Result<Value> {
     }
     // A snapshot run (the pin names store_sha256) reads one frozen store: every arm answers from all of it, as /search
     // would at that moment, and the cutoff only decides which gold ids count. Without a snapshot the cutoff also drops
-    // later hits, as stage 1 did (Emmy: never filter after top-k in a snapshot run).
+    // later hits, as stage 1 did (a seat: never filter after top-k in a snapshot run).
     let hit_cutoff = if pin.store_sha256.is_some() { i64::MAX } else { pin.cutoff_seq };
     // The truth at the cutoff: a relevant id that does not exist, or came after the cutoff, is not a positive.
     let mut truth: Vec<HashSet<String>> = Vec::new();
@@ -664,7 +668,7 @@ pub fn run(s: &Store, setup: &Setup) -> anyhow::Result<Value> {
     let leakage = leaks(s, gold)?;
     let kmax = pin.k.iter().copied().max().unwrap_or(10).max(10);
     // One warm pass per arm (the pin's protocol), then the measured pass; the store is one connection, concurrency is 1.
-    // Prewarm (Emmy): every framing's query vector once, before any timed arm, so no
+    // Prewarm (a seat): every framing's query vector once, before any timed arm, so no
     // meaning arm pays a cold embedding that a later arm then reuses from the cache. Timed apart, never in an arm.
     let mut prewarm = Value::Null;
     if let Some(sem) = sem.filter(|_| arms.iter().any(|a| needs_meaning(a))) {
@@ -854,7 +858,7 @@ pub fn run(s: &Store, setup: &Setup) -> anyhow::Result<Value> {
         "prewarm": prewarm,
         "leakage": leakage,
         "near_duplicates_across_splits": twins,
-        "latency_verdict": "none: p50/p95 are reported, never compared; on a shared host they do not separate arms (Emmy, OBS-oracle-20001020-24c366310064)",
+        "latency_verdict": "none: p50/p95 are reported, never compared; on a shared host they do not separate arms",
         "rerank": pin.rerank.as_ref().filter(|_| arms.iter().any(|a| is_rerank(a))).map(|r| json!({"model": r.model, "candidates": r.candidates, "prompt_sha256": r.prompt_sha256})),
         "cutoff_role": if pin.store_sha256.is_some() { "truth eligibility only: a snapshot run; arms answer from the whole snapshot; not numerically comparable with a cutoff-filtered run" } else { "truth eligibility and hit filter (stage 1)" },
         "verdicts": verdicts,

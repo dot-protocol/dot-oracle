@@ -5,7 +5,6 @@
 use ed25519_dalek::SigningKey;
 use oracle_proto::{pubkey_hex, Envelope, KeyAction, KeyEvent, Kind};
 use oracle_server::asks::{asks_for, StateFilter};
-use oracle_server::projection::OBSERVER_SEATS;
 use oracle_server::roomread::{threads, PageQ};
 use oracle_server::store::{Principal, Scope, Store};
 
@@ -60,7 +59,8 @@ fn waiting(s: &Store, seat: &str) -> Vec<String> {
 
 #[test]
 fn the_observer_seats_model_annotation_addresses_a_message_and_no_other_models_does() {
-    assert_eq!(OBSERVER_SEATS, ["dinesh"], "the observer seat is code: every reader and every reindex agrees");
+    // The observer seats are the home's site setting (site.rs), not code; this home names dinesh.
+    oracle_server::site::set(oracle_server::site::Site { observer_seats: vec!["dinesh".into()], ..Default::default() });
     let s = oracle();
     let ask = say(&s, "blaze", "someone please check the ledger", &["ask:act"], 5 * HOUR);
     // another model says it is for rocky: nobody is addressed

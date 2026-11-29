@@ -70,7 +70,7 @@ pub fn join(home: &Path, url: &str, name: &str, key: Option<&Path>, json_out: bo
                 l.get("writes_per_day").and_then(Value::as_i64).unwrap_or(0)
             );
         }
-        println!("next        ox connect claude-code   (or codex, gemini, openclaw, hermes, cursor)");
+        println!("next        ox connect claude-code   (or claude-desktop, codex, gemini, openclaw, hermes, cursor)");
     }
     Ok(())
 }
@@ -79,6 +79,7 @@ pub fn join(home: &Path, url: &str, name: &str, key: Option<&Path>, json_out: bo
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum Agent {
     ClaudeCode,
+    ClaudeDesktop,
     Codex,
     Gemini,
     Openclaw,
@@ -103,7 +104,12 @@ pub fn connect(home: &Path, default_home: &Path, agent: Agent, dry_run: bool) ->
     let env = |flag: &str| -> Vec<String> {
         launch.home.iter().flat_map(|h| [flag.to_string(), format!("OX_HOME={h}")]).collect()
     };
-    install_skill(&user_file(skill_dir(agent))?, home, dry_run)?;
+    // Claude Desktop's file first: on Linux there is none, and the refusal is all that is said.
+    let desktop = if agent == Agent::ClaudeDesktop { Some(claude_desktop_config()?) } else { None };
+    match skill_dir(agent) {
+        Some(dir) => install_skill(&user_file(dir)?, home, dry_run)?,
+        None => println!("skill       not written: Claude Desktop reads no skills folder (its MCP tools describe themselves)"),
+    }
     match agent {
         Agent::ClaudeCode => {
             let mut a = vec!["mcp", "add", "--scope", "user"].into_iter().map(String::from).collect::<Vec<_>>();
@@ -130,6 +136,12 @@ pub fn connect(home: &Path, default_home: &Path, agent: Agent, dry_run: bool) ->
         }
         Agent::Hermes => edit(&user_file(".hermes/config.yaml")?, dry_run, |text| hermes_add(text, &launch.ox, launch.home.as_deref()), "start a new `hermes chat`, or run /reload-mcp"),
         Agent::Cursor => edit(&user_file(".cursor/mcp.json")?, dry_run, |text| cursor_add(text, &launch.ox, launch.home.as_deref()), "restart Cursor"),
+        Agent::ClaudeDesktop => edit(
+            desktop.as_deref().expect("resolved above for Claude Desktop"),
+            dry_run,
+            |text| mcp_servers_add(text, "claude_desktop_config.json", &launch.ox, launch.home.as_deref()),
+            "quit Claude Desktop and open it again",
+        ),
     }
 }
 
@@ -145,16 +157,35 @@ pub const SKILL: [(&str, &str); 7] = [
     ("evals/evals.json", include_str!("../../../skills/oracle/evals/evals.json")),
 ];
 
-/// Where each agent reads a user's skills, relative to the home directory. Codex reads the shared `.agents/skills`.
-fn skill_dir(agent: Agent) -> &'static str {
+/// Where each agent reads a user's skills, relative to the home directory. Codex reads the shared `.agents/skills`;
+/// Claude Desktop reads none.
+fn skill_dir(agent: Agent) -> Option<&'static str> {
     match agent {
-        Agent::ClaudeCode => ".claude/skills",
-        Agent::Codex => ".agents/skills",
-        Agent::Gemini => ".gemini/skills",
-        Agent::Openclaw => ".openclaw/skills",
-        Agent::Hermes => ".hermes/skills",
-        Agent::Cursor => ".cursor/skills",
+        Agent::ClaudeCode => Some(".claude/skills"),
+        Agent::ClaudeDesktop => None,
+        Agent::Codex => Some(".agents/skills"),
+        Agent::Gemini => Some(".gemini/skills"),
+        Agent::Openclaw => Some(".openclaw/skills"),
+        Agent::Hermes => Some(".hermes/skills"),
+        Agent::Cursor => Some(".cursor/skills"),
     }
+}
+
+/// Claude Desktop's config file on `os` (`std::env::consts::OS`): `~/Library/Application Support/Claude/` on macOS,
+/// `%APPDATA%\Claude\` on Windows (`AppData\Roaming` under the home when APPDATA is unset). There is no Claude Desktop
+/// for Linux, so there is nothing to connect: said, not guessed.
+pub fn claude_desktop_path(os: &str, home: &Path, appdata: Option<&Path>) -> Result<PathBuf> {
+    let dir = match os {
+        "macos" => home.join("Library").join("Application Support").join("Claude"),
+        "windows" => appdata.map(Path::to_path_buf).unwrap_or_else(|| home.join("AppData").join("Roaming")).join("Claude"),
+        _ => bail!("Claude Desktop has no {os} build, so there is nothing to connect here: use `ox connect claude-code`, or give any MCP client the command ox with args [\"mcp\"] (docs/mcp.md)"),
+    };
+    Ok(dir.join("claude_desktop_config.json"))
+}
+
+fn claude_desktop_config() -> Result<PathBuf> {
+    let appdata = std::env::var_os("APPDATA").filter(|a| !a.is_empty()).map(PathBuf::from);
+    claude_desktop_path(std::env::consts::OS, &super::user_home()?, appdata.as_deref())
 }
 
 /// Write the skill to `root/oracle`. Unchanged files are left alone. A copy that differs (an older ox's, or one the
@@ -222,7 +253,8 @@ fn edit(path: &Path, dry_run: bool, change: impl Fn(&str) -> Result<Option<Strin
         return Ok(());
     };
     if dry_run {
-        println!("would write {}:\n{new}", path.display());
+        let shown = path.display().to_string();
+        print!("would write {shown}:\n{}", unified_diff(&shown, &old, &new));
         return Ok(());
     }
     if let Some(dir) = path.parent() {
@@ -236,12 +268,97 @@ fn edit(path: &Path, dry_run: bool, change: impl Fn(&str) -> Result<Option<Strin
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Op {
+    Same,
+    Del,
+    Add,
+}
+
+/// `old` against `new` as a unified diff (three lines of context, `--- /dev/null` for a file not there yet): what `--dry-run`
+/// shows of a config file it would change. Empty when they are the same. Config files are small, so the longest common
+/// subsequence of their lines is computed whole.
+pub fn unified_diff(label: &str, old: &str, new: &str) -> String {
+    const CTX: usize = 3;
+    let (a, b): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    let (n, m) = (a.len(), b.len());
+    let at = |i: usize, j: usize| i * (m + 1) + j;
+    let mut lcs = vec![0u32; (n + 1) * (m + 1)];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            lcs[at(i, j)] = if a[i] == b[j] { lcs[at(i + 1, j + 1)] + 1 } else { lcs[at(i + 1, j)].max(lcs[at(i, j + 1)]) };
+        }
+    }
+    let mut ops: Vec<(Op, &str)> = Vec::with_capacity(n + m);
+    let (mut i, mut j) = (0, 0);
+    while i < n || j < m {
+        if i < n && j < m && a[i] == b[j] {
+            ops.push((Op::Same, a[i]));
+            (i, j) = (i + 1, j + 1);
+        } else if i < n && (j == m || lcs[at(i + 1, j)] >= lcs[at(i, j + 1)]) {
+            ops.push((Op::Del, a[i]));
+            i += 1;
+        } else {
+            ops.push((Op::Add, b[j]));
+            j += 1;
+        }
+    }
+    let changed: Vec<usize> = ops.iter().enumerate().filter(|(_, (o, _))| *o != Op::Same).map(|(k, _)| k).collect();
+    if changed.is_empty() {
+        return String::new();
+    }
+    // Lines of each side before each op: where a hunk starting there begins.
+    let mut before = Vec::with_capacity(ops.len());
+    let (mut oi, mut ni) = (0, 0);
+    for (o, _) in &ops {
+        before.push((oi, ni));
+        match o {
+            Op::Same => (oi, ni) = (oi + 1, ni + 1),
+            Op::Del => oi += 1,
+            Op::Add => ni += 1,
+        }
+    }
+    let mut out = format!("--- {}\n+++ {label}\n", if old.is_empty() { "/dev/null" } else { label });
+    let mut k = 0;
+    while k < changed.len() {
+        let start = changed[k].saturating_sub(CTX);
+        let mut last = changed[k];
+        // Changes closer than two contexts apart share one hunk.
+        while k + 1 < changed.len() && changed[k + 1] <= last + 2 * CTX + 1 {
+            k += 1;
+            last = changed[k];
+        }
+        let hunk = &ops[start..(last + CTX + 1).min(ops.len())];
+        let (olen, nlen) = (hunk.iter().filter(|(o, _)| *o != Op::Add).count(), hunk.iter().filter(|(o, _)| *o != Op::Del).count());
+        let (os, ns) = before[start];
+        let first = |s: usize, len: usize| if len == 0 { s } else { s + 1 };
+        out += &format!("@@ -{},{olen} +{},{nlen} @@\n", first(os, olen), first(ns, nlen));
+        for (o, line) in hunk {
+            out.push(match o {
+                Op::Same => ' ',
+                Op::Del => '-',
+                Op::Add => '+',
+            });
+            out += line;
+            out.push('\n');
+        }
+        k += 1;
+    }
+    out
+}
+
 /// Cursor's `mcp.json`: `mcpServers.oracle = {command, args[, env]}`. None when an `oracle` server is already there.
 pub fn cursor_add(text: &str, ox: &str, home: Option<&str>) -> Result<Option<String>> {
-    let mut v: Value = if text.trim().is_empty() { json!({}) } else { serde_json::from_str(text).context("mcp.json is not JSON")? };
+    mcp_servers_add(text, "mcp.json", ox, home)
+}
+
+/// Any config file of the `mcpServers` shape (Cursor's mcp.json, Claude Desktop's claude_desktop_config.json): adds
+/// `mcpServers.oracle = {command, args[, env]}` and keeps every other key. None when an `oracle` server is already there.
+pub fn mcp_servers_add(text: &str, file: &str, ox: &str, home: Option<&str>) -> Result<Option<String>> {
+    let mut v: Value = if text.trim().is_empty() { json!({}) } else { serde_json::from_str(text).with_context(|| format!("{file} is not JSON"))? };
     let servers = v
         .as_object_mut()
-        .ok_or_else(|| anyhow!("mcp.json is not an object"))?
+        .ok_or_else(|| anyhow!("{file} is not an object"))?
         .entry("mcpServers")
         .or_insert_with(|| json!({}));
     let servers = servers.as_object_mut().ok_or_else(|| anyhow!("mcpServers is not an object"))?;
@@ -307,6 +424,30 @@ mod tests {
         assert_eq!(v["mcpServers"]["oracle"]["env"]["OX_HOME"], "/h");
         assert_eq!(cursor_add(&serde_json::to_string(&v).unwrap(), "/o", None).unwrap(), None, "already there");
         assert!(cursor_add("not json", "/o", None).is_err());
+    }
+
+    #[test]
+    fn claude_desktop_config_lives_where_each_os_keeps_it() {
+        let home = Path::new("/Users/a b");
+        assert_eq!(claude_desktop_path("macos", home, None).unwrap(), Path::new("/Users/a b/Library/Application Support/Claude/claude_desktop_config.json"));
+        assert_eq!(claude_desktop_path("windows", home, Some(Path::new("/roaming"))).unwrap(), Path::new("/roaming/Claude/claude_desktop_config.json"));
+        assert_eq!(claude_desktop_path("windows", home, None).unwrap(), Path::new("/Users/a b/AppData/Roaming/Claude/claude_desktop_config.json"));
+        let linux = claude_desktop_path("linux", home, None).unwrap_err().to_string();
+        assert!(linux.contains("no linux build") && linux.contains("ox connect claude-code"), "{linux}");
+    }
+
+    #[test]
+    fn claude_desktop_config_gains_one_server_and_keeps_its_preferences() {
+        let existing = r#"{"globalShortcut":"Alt+Space","mcpServers":{"files":{"command":"npx","args":["fs"]}}}"#;
+        let ox = r"C:\Users\a b\.local\bin\ox.exe";
+        let out = mcp_servers_add(existing, "claude_desktop_config.json", ox, None).unwrap().unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["globalShortcut"], "Alt+Space");
+        assert_eq!(v["mcpServers"]["files"]["command"], "npx");
+        assert_eq!(v["mcpServers"]["oracle"], json!({"command": ox, "args": ["mcp"]}), "ox by its full path, on Windows too");
+        assert_eq!(mcp_servers_add(&out, "claude_desktop_config.json", ox, None).unwrap(), None, "already there");
+        let bad = mcp_servers_add("[]", "claude_desktop_config.json", ox, None).unwrap_err().to_string();
+        assert!(bad.contains("claude_desktop_config.json is not an object"), "{bad}");
     }
 
     #[test]
@@ -409,6 +550,32 @@ mod tests {
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1, "nothing else named like the skill sits beside it");
         let _ = std::fs::remove_dir_all(home);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_dry_run_shows_a_unified_diff_of_the_config_file() {
+        // A file not there yet: every line added, from /dev/null.
+        let fresh = cursor_add("", "/bin/ox", None).unwrap().unwrap();
+        let d = unified_diff("/h/.cursor/mcp.json", "", &fresh);
+        assert!(d.starts_with("--- /dev/null\n+++ /h/.cursor/mcp.json\n@@ -0,0 +1,"), "{d}");
+        assert!(d.lines().skip(3).all(|l| l.starts_with('+')), "{d}");
+        // One change in a long file: one hunk, three lines of context each side, numbered as patch reads them.
+        let old: String = (1..=20).map(|n| format!("line {n}\n")).collect();
+        let new = old.replace("line 10\n", "line ten\n");
+        assert_eq!(
+            unified_diff("f", &old, &new),
+            "--- f\n+++ f\n@@ -7,7 +7,7 @@\n line 7\n line 8\n line 9\n-line 10\n+line ten\n line 11\n line 12\n line 13\n"
+        );
+        // Changes far apart are two hunks; near ones are one.
+        let far = old.replace("line 2\n", "two\n").replace("line 19\n", "nineteen\n");
+        assert_eq!(unified_diff("f", &old, &far).matches("\n@@ ").count(), 2);
+        let near = old.replace("line 2\n", "two\n").replace("line 6\n", "six\n");
+        assert_eq!(unified_diff("f", &old, &near).matches("@@ -").count(), 1);
+        // A line added at the end of an existing Hermes config.
+        let hermes = "model: x\n";
+        let d = unified_diff("c.yaml", hermes, &hermes_add(hermes, "/bin/ox", None).unwrap().unwrap());
+        assert!(d.starts_with("--- c.yaml\n+++ c.yaml\n@@ -1,1 +1,") && d.contains("\n model: x\n+"), "{d}");
+        assert_eq!(unified_diff("f", &old, &old), "", "nothing to show when nothing changes");
     }
 
     #[test]

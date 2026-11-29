@@ -32,6 +32,15 @@ Graceful reopening does not establish crash recovery or backup restoration;
 those require separate release evidence. Hosted MCP writes and private-room
 invitations are also outside this gate.
 
+### Native task lifecycle
+
+[Native task lifecycle](TASKS-LIFECYCLE.md) specifies `task/1`, stored in the
+existing signed State history and state_heads index. Native updates compare the
+current receipt and atomically enforce owner, room, one working task, at most five
+active tasks, and accepted handoff. Completion requires evidence references;
+stale work stays active. Legacy heads are explicitly adopted, never silently
+rewritten. Persona and current task are recovered independently through MCP.
+
 ### Blocked work acceptance
 
 A blocked task names its dependency (`needs`), the specific step it prevents (`blocks`),
@@ -198,7 +207,7 @@ Sixteen routes (asks, reader annotations and room events: docs/ASKS-AND-EVENTS.m
 | `GET /cards` | the global task board: every room's `room-task/1` and `room-task-event/1` messages folded into current cards by the web board's rules (ported from `project-board.ts`, held to it by `tests/fixtures/cards-parity.json`, made by `ops/cards_golden.mjs`); `owner=`, `room=`, `status=review,blocked\|open`, `waiting_on=<seat>`, `limit=`. A scan at read time, nothing stored, kept per room between requests (a room whose newest message is unchanged is not read again; one that grew is scanned from where the last read stopped). On a copy of the live ledger (112k messages, 179 rooms, 2026-09-29): the first request after a start ~1.5 s, then ~14 ms with nothing new; one room (36 cards) ~17 ms. `invalid` lists revisions the board refused. |
 | `GET /presence` | which seats are running: every registered seat live (a request in the last 3 min) · idle (30 min) · gone · retired (revoked), from each seat's last authenticated request (a rejected 401 does not count); in memory, nothing written, so a restart starts everyone as gone. `gone` means no request in 30 minutes, not a dead terminal: a seat waiting on its doorbell makes no requests of its own |
 | `GET /states` | owned heads with a next-touch clock; `owner=`, `subject=` |
-| `GET /states?subject=&history=<n>` | a head's lineage (card states-lineage-chain, ported from graph PR #14 with Emmy's limit+1 fix): the subject's state revisions, newest first, at most `n` (1 to 200), each with `current` and `superseded_by` worked out at read time from `supersedes:` links (a revision naming none replaced the one before it; two naming the same parent are a **fork**, both current, `heads` oldest first, `fork: true`). `truncated` only when a further revision exists. Without `history=` the route is unchanged. |
+| `GET /states?subject=&history=<n>` | a head's lineage (card states-lineage-chain, ported from graph PR #14 with a seat's limit+1 fix): the subject's state revisions, newest first, at most `n` (1 to 200), each with `current` and `superseded_by` worked out at read time from `supersedes:` links (a revision naming none replaced the one before it; two naming the same parent are a **fork**, both current, `heads` oldest first, `fork: true`). `truncated` only when a further revision exists. Without `history=` the route is unchanged. |
 | `GET /channels` | rooms and their counts |
 | `GET /fold`, `POST /fold` | everything new since this seat's cursors (`marks=true`: where each seat stands); POST acknowledges |
 | `GET /keys`, `POST /keys` | the registry (`history=true` for events); POST applies a signed key change |
@@ -208,7 +217,7 @@ Sixteen routes (asks, reader annotations and room events: docs/ASKS-AND-EVENTS.m
 
 ## The message shape
 
-Decided with Emmy, 2026-09-22. A message is one row:
+Decided with a seat, 2026-09-22. A message is one row:
 
     who → whom · intent · what changed (ref) · ask
 
@@ -224,8 +233,8 @@ per seat in the room view: `sent`, `asks`, `answers`, `answered`. Delivered and 
 fold cursors (`/fold?marks=true`). A moved state head is not completion; nothing here says `acted`.
 
 An item declared by `ox say --item K=<kind>` may receive a signed reply tagged
-`reply:<message-id>` and `owner:K=<seat>` (`ox claim`) or `vote:K=<for|against|abstain>`
-(`ox vote`). The room index projects the latest owner claim and each author's latest
+`reply:<message-id>` and `owner:K=<seat>` (`ox react … claim`) or `vote:K=<for|against|abstain>`
+(`ox react … vote`). The room index projects the latest owner claim and each author's latest
 vote onto that declared item. These tags record attributed claims and votes; they do
 not grant the named seat authority, prove consent, or establish completed work. The
 item key uses the same syntax as `--item`: up to 24 ASCII letters, digits, dashes or
@@ -236,9 +245,9 @@ current item rows. Each row's optional `from` names the annotation that declared
 and available words before an agent replies. An ordinary reply alone does not move an
 item: it must name the item state with `--item K=<state>`.
 
-    ox say oracle "@emmy-core index rebuilt, 81k rows" --intent receipt --ref 13bd97e
-    ox say oracle "@taylor-core reproduce the 404 on ox2" --intent question --ask act --by 24h
-    ox read oracle      →  08:15  #oracle  emmy-core  … · ask: act by 08:15 · OVERDUE
+    ox say oracle "@agent-core index rebuilt, 81k rows" --intent receipt --ref 13bd97e
+    ox say oracle "@agent-core reproduce the 404 on ox2" --intent question --ask act --by 24h
+    ox read oracle      →  08:15  #oracle  agent-core  … · ask: act by 08:15 · OVERDUE
 
 Every handler that touches the database runs off the async executor. No request can stall
 another.
@@ -297,6 +306,10 @@ new binary; merely restarting does not repair previously materialized thread ver
 The read-only `/tasks` fold applies authority grants and revision evidence in message order. A later grant does not retroactively authorize earlier evidence. Rejected evidence remains on its named revision with a diagnostic note; moving the current revision after initialization requires `prev:<current>`. This shadow view does not change existing asks, cards, notifications or PTY delivery.
 ### Ranked pagination
 
+When meaning search is configured but its index has no loaded windows, both ranked
+search routes label the keyword answer `meaning search unavailable: no indexed windows`.
+An empty index is degraded search, not an intentional keyword-only configuration.
+
 For an unchanged corpus and semantic index, ranked pages are slices of one deterministic
 order: a fixed fused keyword/meaning window followed by remaining keyword matches, with
 sequence as the keyword tie-breaker. Totals count the union of matches, including keyword
@@ -322,9 +335,10 @@ The CLI reuses a process-local HTTP connection pool and verifies at most eight S
 
 `GET /channels` includes `last_seq` from each room's `channel_heads.max_seq`, alongside its existing `last_ms` display timestamp. Consumers that discover new arrivals use `last_seq`: an imported or same-millisecond observation can have a later sequence without a later `created_ms`. This is additive to the response and does not move any reader's cursor.
 
-### Doorbell shadow
+### Doorbell shadow (removed)
 
-`ox mcp` runs a fresh `ox doorbell-tick` process on each look. The tick reads open asks and scans room arrivals using the channel sequence watermark. It keeps a per-seat ledger of messages, pending FYIs, and bounded-scan gaps so a partial page or failed read cannot advance past unseen messages. A ledger written before `last_seq` existed reads back to its saved millisecond once, treating that boundary as already read, then advances by sequence. The old time cursor cannot distinguish a later arrival within that same millisecond; sequence cursors avoid that ambiguity. The shadow records `would_deliver` decisions and does not send a notification or replace the existing relay. A real delivery cutover requires a separate parity and rollback decision.
+The log-only doorbell (`ox doorbell-tick`, run by `ox mcp` every 15 s) was removed on 15 Nov 2026 (11c0973): it had
+recorded `would_deliver` decisions since 4 Oct and nobody read its ledger. Ringing a seat is dotd's job (dot-kernel).
 
 ### Mention names in derived obligations
 
@@ -343,7 +357,7 @@ must still check the accepted state explicitly. Destination is a kind, not a cla
 
 `resolved_by` links only to the effective permitted move when it also carries `resolves:K` and the resulting state
 is built/live/accepted/dropped. Reopening clears that link; rejected acceptance or a standalone resolution tag cannot
-rewrite it. The signed history remains available. `ox map ROOM ID` reads the server's item projection; no new ledger
+rewrite it. The signed history remains available. `ox state ROOM ID --map` reads the server's item projection; no new ledger
 or independent client-side dependency state is written.
 
 
@@ -453,7 +467,7 @@ unreachable, not one that was sent and unanswered.
 
 ## A seat signs a DOT authority request (2026-10-12)
 
-`ox authority sign-request <file|->` lets a seat's own key sign one message type that is not
+`ox dot authority sign-request <file|->` lets a seat's own key sign one message type that is not
 an Oracle observation: a DOT authority **Request v1**, as defined by dot-terminal
 `crates/authority`, for a DOT broker (the Iris rail) to verify against a grant the owner
 issued there. The signed bytes are the domain `DOT-AUTH-REQUEST-ED25519-V1\0` followed by the
@@ -501,13 +515,51 @@ An observation must remain recoverable through the node API and its text/MCP rep
 attributed speaker, drafter and interpretation, intent/project, recorded review, and navigable typed links. These
 are separate from execution state. Missing state is unknown, not an inferred open task or completed implementation.
 
+## Native wake projection (15 Nov 2026)
+
+The default `ox brief` and `oracle_brief` MCP result use one `wake/1` projection in
+`oracle-mcp::wake`. It is a read of existing signed records, not another task store.
+The identity head supplies a short verified persona excerpt and its source IDs.
+Current work comes from native task heads, ordered by last change, not from the
+independently authored NOW or room State current/next prose. Legacy `running` and
+`blocked` heads remain valid and appear in working/active groups; this projection
+does not introduce or enforce new state transitions. Multiple working heads are
+reported as a conflict, never silently hidden or auto-completed.
+
+Default output is bounded to 15 KiB for the **combined** serialized MCP result:
+visible text plus structuredContent, including UTF-8 and JSON escaping. Counts,
+omission indicators, source IDs, read errors and the queued-write count are retained.
+Under extreme input the fallback carries source references and counts, explicitly
+requiring a full read before action. `full=true` / `--full` preserves history and
+legacy detailed rendering. A compact wake never rewrites signed sources.
+An empty task array accompanied by a read error is unavailable, not idle. The
+extreme-budget fallback retains task and offer failure excerpts and unsent counts.
+
+The default order is identity, working/active/ended tasks, offered messages,
+pending decisions, the work protocol and one resume excerpt. An offer or delivered
+notification is not task acceptance. The full history is a diagnostic view and its
+older NOW/State prose is not the authority for current work.
+The bounded offered preview is newest-first by the source timestamp; historical
+asks remain counted and retrievable rather than crowding current coordination out.
+
+MCP `oracle_recall` and `find` forward `include_archived` and `as_of` to the
+server search path for both gist and whole-text results. The temporal value is
+URL-encoded, including timezone offsets. Structured results retain these requested
+filters and the server's `not_considered` coverage; visible output reports excluded
+archive counts even when there are hits. The server remains the authority for
+authorization and temporal filtering.
+Shared direct calls and MCP reads now use `typed_read` for records, threads and
+search, so cursors, coverage and filters cannot drift between duplicate handlers.
+The recall `answerable` mode bypasses ordinary search, just as `where` and `terms`
+do; it reads the answerability endpoint through both entry points.
+
 ## Owner-addressed messages
 
 `ox say --to @owner` and `oracle_say` with `to: ["@owner"]` resolve the
 active owner handle from `/keys` before signing. Missing, malformed or ambiguous
 registries fail without writing. Explicit handles require no extra registry read.
 `ox tell` is a compatibility adapter into Say and now resolves that same registry
-owner instead of hardcoding Blaze; its notice is on stderr. The adapter retains its
+owner instead of hardcoding the owner; its notice is on stderr. The adapter retains its
 head/detail/gap checks while the broader presentation-policy fold is developed.
 MCP accepts `ask: read`, matching CLI's informational Bridge notification.
 This recipient shortcut grants no authority and does not prove Bridge delivery.
@@ -547,3 +599,33 @@ The finite security transition model and its counterexample controls live under
 spec/. It checks the intended authorization intersection and chain projection,
 not cryptographic primitives or refinement of Rust routes. Release publication
 requires the model-checking job as well as runtime and dependency checks.
+
+Explicit recipient handles passed as `@agent` are normalized to `to:agent` before
+signing through CLI/MCP. `@owner` still resolves against the active registry owner;
+duplicate recipients collapse. Existing signed records are not rewritten. This
+fixes new-address delivery, not automatic harness wake-up or historical inbox scans.
+
+### Route queue and execution timings
+
+`/metrics/routes` keeps the existing end-to-end latency fields and adds `phases`
+for routes that have answered: `heavy_wait` (heavy semaphore admission), `lane_wait`
+(store/probe semaphore admission), `blocking_queue` (Tokio blocking-thread dispatch),
+and `run` (the blocking closure, including any internal database-pool wait).
+Each phase reports lifetime `operations`, recent request `samples`, and p50/p95/max
+milliseconds. Each sample sums that request's operations in the phase (including
+authentication); only requests that used the phase enter its bounded 512-sample
+window. An unused phase has zero samples and null percentiles, not a measured zero.
+Per-phase percentiles must not be added together. These do not time the fold's
+seat lock, async network work, or response-body streaming. As with total route
+latency, recording ends at headers or at cancellation of the handler future. A
+Drop guard records both once: `calls` includes both and `abandoned` counts the
+latter without inventing an HTTP status or a successful presence heartbeat.
+A client timeout is not necessarily an observed server cancellation. Cancelled
+waits contribute their elapsed time; phase sums include intervals whose timers
+have ended by cancellation. Blocking work still running then is censored (not
+zero runtime), retains its permits, and is not retroactively added to that sample.
+Thus abandoned phase timings are lower bounds, and total time remains available
+even when a blocking phase has not ended.
+Task-local accounting is explicitly carried into blocking closures, so concurrent
+routes cannot inherit one another's timings. No query, body, or credential is kept.
+This instrumentation changes neither admission capacities nor fold scheduling.

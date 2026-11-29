@@ -4,8 +4,8 @@ Status: 4 Nov 2026. This is the competitor map's reflection row: Hindsight's obs
 Cognee's improve. Memories pile up one by one. Reflection reads the ones that came since the last reflection and writes
 what the team now holds true about each subject they speak of.
 
-An Oracle has one reflector, not one per agent (Blaze, 4 Nov 2026: "every agent should not have their own nightly
-reflection ... there should only be one, Pythia, which would be doing it for all of oracle"). On ours it is Pythia's seat.
+An Oracle has one reflector, not one per agent (the owner, 4 Nov 2026: "every agent should not have their own nightly
+reflection ... there should only be one, a seat, which would be doing it for all of oracle"). On ours it is a seat's seat.
 
 ## What happens
 
@@ -41,7 +41,7 @@ reflection ... there should only be one, Pythia, which would be doing it for all
 ## Sleep-time
 
 On core it runs once a night for the whole Oracle: `ops/systemd/oracle-reflect.timer`, 22:00 UTC (03:30 IST), runs
-`ox --home /var/lib/pythia/ox reflect --room all --except brain,world,estate,hustler-book,hustler-desk` as Pythia at
+`ox --home /var/lib/agent/ox reflect --room all --except brain,world,estate,trading-book,trading-desk` as a seat at
 low priority (on 4 Nov 2026, about 500 of the 536 memories were in #memory and the rest in a dozen seat rooms), with `Persistent=true` so a missed night
 runs at the next start. It needs the server's model (`ORACLE_EXTRACT_URL`; without one each run is refused and changes
 nothing). `oracle up` installs no reflection: an agent seat never reflects on its own. By hand, `ox reflect --dry-run`

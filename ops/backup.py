@@ -13,7 +13,7 @@ count=d.execute('SELECT count(*) FROM observations').fetchone()[0];d.close()
 if check!='ok':raise RuntimeError('backup integrity failed')
 os.replace(tmp,p)
 receipt={'backup':p.name,'integrity':check,'observations':count,'sha256':hashlib.file_digest(open(p,'rb'),'sha256').hexdigest()}
-# What a restore cannot rebuild from oracle.db (Grok's deep dive, 2026-10-10: the backup skipped them): the seat keys
+# What a restore cannot rebuild from oracle.db (a seat's deep dive, 2026-10-10: the backup skipped them): the seat keys
 # this server holds (keys/, hosted/) and the auth secrets, as one root-only tar; and the meaning-search vectors, which
 # take hours to re-embed on CPU, copied consistently like the store.
 import tarfile
@@ -38,7 +38,7 @@ print(json.dumps(receipt))
 
 # The store only grows (signed observations are never rewritten), so the newest backup holds every
 # older one. One a day was kept forever: 7 days, 6 GB and growing ~1 GB a day on a 97%-full disk
-# (Blaze, 2026-09-27). Keep the newest ORACLE_BACKUP_KEEP (default 3); a receipt goes with its backup.
+# (the owner, 2026-09-27). Keep the newest ORACLE_BACKUP_KEEP (default 3); a receipt goes with its backup.
 keep=int(os.environ.get('ORACLE_BACKUP_KEEP','3'))
 for old in sorted(x for x in root.glob('*.db') if not x.name.endswith('.vectors.db'))[:-keep]:
     old.unlink();old.with_suffix('.json').unlink(missing_ok=True)

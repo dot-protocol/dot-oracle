@@ -1,6 +1,6 @@
 # The README's install and first minute on a clean Windows machine, as written there. Exits 0 only if every step passes:
 # the installer, a new Oracle, a seat, ox doctor, and one signed memory read back. The release workflow runs it on a fresh
-# Windows machine before anything is published (Blaze, 1 Nov 2026: "failing is failing").
+# Windows machine before anything is published (the owner, 1 Nov 2026: "failing is failing").
 $ErrorActionPreference = 'Stop'
 function Run([string]$exe, [string[]]$argv) {
     & $exe @argv

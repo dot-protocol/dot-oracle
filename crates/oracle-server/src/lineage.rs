@@ -1,4 +1,4 @@
-//! A head's lineage (`GET /states?subject=&history=<n>`), ported from graph-Oracle PR #14 with Emmy's limit+1 fix.
+//! A head's lineage (`GET /states?subject=&history=<n>`), ported from graph-Oracle PR #14 with a seat's limit+1 fix.
 //!
 //! A subject's revisions are its state writes (`kind: state`, tagged `subject:<s>`). Nothing stored changes: `current` and `superseded_by` are worked out
 //! here, at read time, from the revisions' own links.

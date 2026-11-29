@@ -1,4 +1,4 @@
-//! Minds (Blaze, 3 Nov 2026: "minds is supposed to be a list of minds in oracle with their statements", shown in the shape of
+//! Minds (the owner, 3 Nov 2026: "minds is supposed to be a list of minds in oracle with their statements", shown in the shape of
 //! Brain cases and the Names index): every author, carbon or silicon, ranked by how much they have said; and one mind's
 //! statements whole, newest first. A statement is a say or a memory the mind wrote; a reaction mark (react:*) and a task-head
 //! write are not. What the reader may not see (a private room it is not in, a room outside its scope) is never shown.

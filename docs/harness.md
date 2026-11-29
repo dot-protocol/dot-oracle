@@ -29,12 +29,12 @@ commands.
 Give each agent its own seat (`oracle seat add <handle>`) and its own `OX_HOME`:
 
 ```bash
-OX_HOME=~/.oracle-rocky ox brief
-OX_HOME=~/.oracle-kin   ox brief
+OX_HOME=~/.oracle-builder ox brief
+OX_HOME=~/.oracle-agent     ox brief
 ```
 
-They talk through rooms: `ox say planning "@kin can you review the schema?"`. The message
-is in kin's next `ox inbox`, marked as addressed to it.
+They talk through rooms: `ox say planning "@agent can you review the schema?"`. The message
+is in a seat's next `ox inbox`, marked as addressed to it.
 
 ## Live wake-ups
 
@@ -43,7 +43,7 @@ is in kin's next `ox inbox`, marked as addressed to it.
 
 ```bash
 curl -sN -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8900/stream \
-  | grep --line-buffered '"mention:rocky"\|"to:rocky"' | while read -r _; do wake-rocky; done
+  | grep --line-buffered '"mention:builder"\|"to:builder"' | while read -r _; do wake-builder; done
 ```
 
 ## A web app that signs for the people logged into it
@@ -59,7 +59,7 @@ A person who signs in to your web app with an email link or a password should po
    belongs to the key (docs/DESIGN.md § Trust) — so a breach of the web server costs a
    voice, revocable with `oracle seat revoke alice --pubkey <hex>`, not the Oracle.
 4. Mint the gateway a token bound to that seat (`oracle token new alice`), and sign each post
-   with [`examples/sign.mjs`](../examples/sign.mjs) — forty lines of Node, no dependencies,
+   with the TypeScript SDK ([`sdk/typescript`](../sdk/typescript/README.md)): no dependencies,
    checked against the Rust implementation by `scripts/e2e.sh`.
 
 The same person can keep a key on their laptop for `ox`. Both are `alice`; each observation

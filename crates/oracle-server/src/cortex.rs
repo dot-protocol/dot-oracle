@@ -1,4 +1,4 @@
-//! The cortex widened (docs/CORTEX.md, Blaze's decision 2026-10-18): nodes, marks and links beside the claims of
+//! The cortex widened (docs/CORTEX.md, the owner's decision 2026-10-18): nodes, marks and links beside the claims of
 //! `claims.rs`, which this file does not touch. A **node** is something that lasts and has a page (question, entity,
 //! concept); a **mark** is evidence that joins a source span (words as they were said) to nodes, with labels, intents, a
 //! project and a verdict; a **link** joins a mark or a node to a node. Nothing is stored here: every value is folded on
@@ -9,11 +9,11 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Noor's schema (Blaze, 25 Oct 2026, docs/CORTEX.md "The graph"): an `observation` is an approved span of someone's
+/// A seat's schema (the owner, 25 Oct 2026, docs/CORTEX.md "The graph"): an `observation` is an approved span of someone's
 /// words, its node id cut from where it was said, not from a title; a `tension` is two things that pull apart, open until
 /// a `completes` link resolves it.
 pub const KINDS: [&str; 5] = ["question", "entity", "concept", "observation", "tension"];
-/// `said-by` joins an observation to the entity who said it (Blaze, 25 Oct: every node under its author, so seats minting
+/// `said-by` joins an observation to the entity who said it (the owner, 25 Oct: every node under its author, so seats minting
 /// nodes cannot blur whose words they are); `refines` joins a later observation to the earlier one it changes (plans
 /// are living: a refined observation reads Superseded, the newest step of the refinement is current).
 /// `supports` (26 Oct): a premise under its conclusion, above all a Belief under the decision or rule it underpins.
@@ -45,15 +45,15 @@ pub fn observation_nid(message: &str, start: u64, end: u64) -> String {
     oracle_proto::sha_hex(format!("observation:{message}:{start}:{end}").as_bytes())
 }
 
-/// The label a node's place in the graph implies (Noor, "topology implies taxonomy"): nobody assigns it.
+/// The label a node's place in the graph implies (a seat, "topology implies taxonomy"): nobody assigns it.
 /// Tension: Decision once something completes it, else Question. Question nodes: Question. Otherwise, by its live links:
 /// constrains anything → Rule; generates two or more → Vision; completes something → Solution; a step in a chain
 /// (depends-on going out and coming in, or out to a node that itself depends on another) → Plan; generates one → Idea
 /// that grew; any other link → Observation; no link at all → Idea.
 /// Where the links decide nothing (a bare Observation or Idea), the first label its author approved stands, so a Rule
-/// Blaze approved reads Rule until the graph says more.
+/// The owner approved reads Rule until the graph says more.
 pub fn form_with_labels(topology: &'static str, labels: &[String]) -> String {
-    // The label its author approved stands (Blaze, 25 Oct: a Problem that constrains a plan is still a Problem); the
+    // The label its author approved stands (the owner, 25 Oct: a Problem that constrains a plan is still a Problem); the
     // links decide only when nobody labelled it, and say Superseded when a later version replaced it.
     match (topology, labels.first()) {
         ("Superseded", _) => topology.to_owned(),
@@ -108,8 +108,8 @@ pub struct Link {
     pub to: String,
     pub kind: String,
     pub message: String,
-    /// How central the target is to the source, 0 to 1 (cargo `weight`; Blaze, 26 Oct: "when there is something very
-    /// core to AXXIS, we mark it as very important; mildly related at a lower score; and if we later connect it to
+    /// How central the target is to the source, 0 to 1 (cargo `weight`; the owner, 26 Oct: "when there is something very
+    /// core to the web client, we mark it as very important; mildly related at a lower score; and if we later connect it to
     /// something, we mark it up"). Set when the link is drawn; a later link record with the same from, to and kind
     /// replaces it, so re-weighing is one record. Absent means unweighed (read as [`DEFAULT_WEIGHT`]).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -161,6 +161,17 @@ pub struct Node {
     pub intents: Vec<String>,
     /// approve / reject, newest wins.
     pub verdict: Option<Verdict>,
+    /// Revisions that came after the node's newest approve, oldest first: `{field, by, record, at_ms}` (a seat, 6 Nov 2026:
+    /// an approval binds the source and quote; what changed later must say so). A new
+    /// approve covers them and clears the list.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub revised_after_approval: Vec<Value>,
+    /// Labels or intents a later record proposed for an approved node: they are not the node's until approved again, so
+    /// an Idea the owner approved never reads as an approved Rule because someone relabelled it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proposed_labels: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proposed_intents: Option<Vec<String>>,
     /// A question's state: open (the default), answered, dropped; newest wins.
     pub status: Option<Verdict>,
     pub notes: Vec<Verdict>,
@@ -212,8 +223,8 @@ fn strings(v: &Value) -> Vec<String> {
     v.as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)).collect()).unwrap_or_default()
 }
 
-/// A record in the ledger a link may point at (Blaze, 25 Oct: link what is marked to what Oracle already observed):
-/// an observation id such as `OBS-axxis-20260320-034`, or an imported id with a known prefix. The edge says how an
+/// A record in the ledger a link may point at (the owner, 25 Oct: link what is marked to what Oracle already observed):
+/// an observation id such as `OBS-web-20260320-034`, or an imported id with a known prefix. The edge says how an
 /// approved observation relates to that record (it generates, refines, contradicts ... it).
 pub fn is_record_id(s: &str) -> bool {
     const PREFIXES: [&str; 6] = ["OBS-", "CE-", "action-", "learning-", "decision-", "context-"];
@@ -286,14 +297,33 @@ pub fn fold(rows: &[Observation]) -> Cortex {
                     // intents (Brain cases, 3 Nov 2026: 18 approved notes went out with unfilled placeholders and could only be
                     // corrected beside the node). Rows come oldest first, so the newest field present wins; the first record
                     // stays the node's mint, and its source and quote never move (they are what the nid is made of).
+                    // After an approve, a note correction applies but is flagged; new labels or intents wait as a proposal
+                    // until approved again (an approval covers what it saw, nothing a later record says).
+                    let approved = n.verdict.as_ref().is_some_and(|v| v.verdict == "approve");
+                    let revision = |f: &str| serde_json::json!({"field": f, "by": o.author, "record": o.id, "at_ms": o.created_ms});
                     if let Some(note) = field(&cargo, "note") {
+                        if approved && n.note.as_deref() != Some(note) {
+                            n.revised_after_approval.push(revision("note"));
+                        }
                         n.note = Some(note.to_owned());
                     }
                     if n.kind == "observation" && cargo["labels"].is_array() {
-                        n.labels = strings(&cargo["labels"]);
+                        let labels = strings(&cargo["labels"]);
+                        if !approved {
+                            n.labels = labels;
+                        } else if labels != n.labels {
+                            n.revised_after_approval.push(revision("labels"));
+                            n.proposed_labels = Some(labels);
+                        }
                     }
                     if cargo["intents"].is_array() {
-                        n.intents = strings(&cargo["intents"]);
+                        let intents = strings(&cargo["intents"]);
+                        if !approved {
+                            n.intents = intents;
+                        } else if intents != n.intents {
+                            n.revised_after_approval.push(revision("intents"));
+                            n.proposed_intents = Some(intents);
+                        }
                     }
                 }
                 None => {
@@ -306,7 +336,8 @@ pub fn fold(rows: &[Observation]) -> Cortex {
                         drafted_by: field(&cargo, "drafted_by").map(str::to_owned),
                         note: field(&cargo, "note").map(str::to_owned), speaker: field(&cargo, "speaker").map(str::to_owned),
                         project: field(&cargo, "project").map(str::to_owned), intents: strings(&cargo["intents"]),
-                        verdict: None, status: None, notes: vec![], marks: vec![], out: vec![], inbound: vec![],
+                        verdict: None, revised_after_approval: vec![], proposed_labels: None, proposed_intents: None,
+                        status: None, notes: vec![], marks: vec![], out: vec![], inbound: vec![],
                     });
                 }
             }
@@ -367,7 +398,14 @@ pub fn fold(rows: &[Observation]) -> Cortex {
                 }
             } else if let Some(n) = nodes.get_mut(target) {
                 match v {
-                    "approve" | "reject" => n.verdict = Some(vd),
+                    "approve" => {
+                        // an approve covers the node as it stands now, proposals included
+                        if let Some(l) = n.proposed_labels.take() { n.labels = l; }
+                        if let Some(i) = n.proposed_intents.take() { n.intents = i; }
+                        n.revised_after_approval.clear();
+                        n.verdict = Some(vd);
+                    }
+                    "reject" => n.verdict = Some(vd),
                     "note" => n.notes.push(vd),
                     _ if n.kind == "question" => n.status = Some(vd),
                     _ => { reject(&mut rejected, o, "answered, dropped and open are for question nodes"); }
@@ -421,14 +459,14 @@ pub fn fold(rows: &[Observation]) -> Cortex {
     Cortex { nodes: nodes.into_values().collect(), marks: marks.into_values().collect(), rejected }
 }
 
-/// One Blaze-approved observation node that points at a record or a node (docs/CORTEX.md "Cited by"). A citation is a
+/// One owner-approved observation node that points at a record or a node (docs/CORTEX.md "Cited by"). A citation is a
 /// reference (`about`, `generates`, `part-of` ...), never an endorsement: it says an approved reading links here.
 #[derive(Debug, Clone, Serialize)]
 pub struct Cite {
     /// The record that minted the citing node.
     pub node: String,
     pub nid: String,
-    /// Who said the cited words, from the node's source span: `blaze` (his prompt), `claude` (a reply), or `unknown`.
+    /// Who said the cited words, from the node's source span: `owner` (his prompt), `claude` (a reply), or `unknown`.
     /// The speaker of the source, not the seat that published it.
     pub said_by: String,
     /// The episode the words come from (`source.chat`): the citation's family. Unknown families never merge.
@@ -470,7 +508,7 @@ impl Attestation {
     }
 }
 
-/// Inbound citations from Blaze-approved observation nodes, by target (a record id or a node id), from the live fold:
+/// Inbound citations from owner-approved observation nodes, by target (a record id or a node id), from the live fold:
 /// withdrawn links and archived nodes are already gone, a node whose newest verdict is not approve counts zero, and a
 /// node citing one target through several links counts once with every kind it uses.
 pub struct Citations {
@@ -484,7 +522,7 @@ pub struct Citations {
 
 impl Citations {
     /// `class` names each approval's [`Attestation`] by its verdict record; a verdict it does not name is unverified.
-    pub fn build(c: &Cortex, class: &BTreeMap<String, Attestation>) -> Citations {
+    pub fn build(c: &Cortex, class: &BTreeMap<String, Attestation>, owner: &str) -> Citations {
         let mut by_target: BTreeMap<String, BTreeMap<String, Cite>> = BTreeMap::new();
         let mut uncounted: BTreeMap<String, BTreeMap<String, Attestation>> = BTreeMap::new();
         let mut nid_of_record = BTreeMap::new();
@@ -500,7 +538,7 @@ impl Citations {
             nid_of_record.insert(n.minted_by.clone(), n.nid.clone());
             let said_by = match (n.source["reply"].as_str().filter(|s| !s.is_empty()), n.source["prompt"].as_str()) {
                 (Some(_), _) => "claude",
-                (None, Some(_)) => "blaze",
+                (None, Some(_)) => owner,
                 _ => "unknown",
             };
             let chat = n.source["chat"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
@@ -586,7 +624,7 @@ const FORM_WORDS: [(&str, &str); 25] = [
     ("visions", "Vision"), ("plan", "Plan"), ("plans", "Plan"), ("discovery", "Discovery"), ("discoveries", "Discovery"),
     ("problem", "Problem"), ("problems", "Problem"), ("prediction", "Prediction"), ("predictions", "Prediction"),
     ("pattern", "Pattern"), ("patterns", "Pattern"), ("solution", "Solution"), ("solutions", "Solution"),
-    ("belief", "Belief"), ("beliefs", "Belief"), ("believe", "Belief"), // Belief, the 16th label (Blaze, 26 Oct)
+    ("belief", "Belief"), ("beliefs", "Belief"), ("believe", "Belief"), // Belief, the 16th label (the owner, 26 Oct)
 ];
 
 /// Lowercase words of a text: letters and digits, everything else a break.
@@ -612,11 +650,11 @@ pub struct ConceptIndex {
     /// the graph's own measure of what later readings built on.
     pub degree: BTreeMap<String, usize>,
     /// The records that minted observations whose approval verifies as the owner's (owner or attested): the one test of
-    /// "approved" recall uses (Emmy's review: never the unchecked `approved_by` field of a node's cargo).
+    /// "approved" recall uses (a seat's review: never the unchecked `approved_by` field of a node's cargo).
     pub approved: BTreeSet<String>,
     /// Each approved observation's quote in its comparable form ([`comparable`]), with its minting record, for quotes of at
     /// least [`COPY_MIN`] characters: recall puts the verified node in place of any copy of the same passage (an import, an
-    /// extract, a conversation index line) that matched better (Blaze, 30 Oct 2026: "the approved marks are actual verified
+    /// extract, a conversation index line) that matched better (the owner, 30 Oct 2026: "the approved marks are actual verified
     /// cortex nodes that should hit on every oracle recall").
     pub quotes: Vec<(String, String)>,
     /// Each concept or entity node's [`certification`], in the order of `nodes`.
@@ -768,7 +806,7 @@ impl ConceptIndex {
             }
         }
         // A form alone leads only when the query is nothing but the form ("what is our best breakthrough"); with other words
-        // and no named node ("the PostgreSQL deadlock problem") the form says nothing about the topic (Emmy's canary).
+        // and no named node ("the PostgreSQL deadlock problem") the form says nothing about the topic (a seat's canary).
         let form = form.filter(|_| !hit_nodes.is_empty() || content.is_empty());
         if let Some(f) = &form {
             // A form alone ("our best breakthroughs") reaches every observation with it; with a named node, only its own.
@@ -817,7 +855,7 @@ pub struct Certification {
 }
 
 /// A node's certification, rolled up from its parts the way NVIDIA Auto Ontology rolls up a term (dal/terms.py `_certification`:
-/// certified, partial or pending; Blaze, 3 Nov 2026: "add check_answerable and partial state to oracle"). A question, entity or
+/// certified, partial or pending; the owner, 3 Nov 2026: "add check_answerable and partial state to oracle"). A question, entity or
 /// concept is `approved` when every current reading linked to it is approved, `partial` when some are, `pending` when none is. A
 /// reading the owner rejected is out of the count (he said it is not this), and so is a superseded one. An observation is its own
 /// verdict: `approved` (a verdict that counts, in `roots`), `rejected`, or `pending`.
@@ -842,7 +880,7 @@ pub fn certification(n: &Node, by_nid: &BTreeMap<&str, &Node>, roots: &BTreeSet<
 
 /// Nodes (one room, one kind, or titles and aliases containing `q`), with their live marks counted, newest first.
 ///
-/// The Cortex is what Blaze approved (Blaze's ruling via Noor, 28 Oct 2026): by default
+/// The Cortex is what the owner approved (the owner's ruling via a seat, 28 Oct 2026): by default
 /// only an observation whose approve verdict counts (his own key, or attested for him by a registered seat such as the
 /// Brain cases page) and a question, entity or concept an approved observation links to; `all` lists every node with its
 /// `approval` (class owner, attested, agent or unverified), so drafts stay reachable but never read as approved.
@@ -854,7 +892,7 @@ fn approved_roots<'a>(c: &'a Cortex, class: &BTreeMap<String, Attestation>) -> B
 }
 
 /// A node in the Cortex: an approved observation, or a current question, entity or concept one links to. A superseded
-/// question, entity or concept is history, not current cortex (Emmy's review of 518a18c): it stays out of the default
+/// question, entity or concept is history, not current cortex (a seat's review of 518a18c): it stays out of the default
 /// list, as ConceptIndex leaves it out, and shows with `superseded_by` under `all`.
 fn in_cortex(n: &Node, approved: &BTreeSet<&str>) -> bool {
     approved.contains(n.nid.as_str())
@@ -862,9 +900,9 @@ fn in_cortex(n: &Node, approved: &BTreeSet<&str>) -> bool {
             && n.inbound.iter().any(|l| l.kind != "said-by" && approved.contains(l.from.as_str())))
 }
 
-/// `GET /cortex?count=1` (schema cortex-count/1): what the brief counts, from one fold and no node rows (Rocky, 1 Nov
+/// `GET /cortex?count=1` (schema cortex-count/1): what the brief counts, from one fold and no node rows (a seat, 1 Nov
 /// 2026: the brief read none of the cortex; the whole list is 2,487 nodes). `approved_nodes` is the default node list's
-/// length (what Blaze approved and what it links to), by kind; `pending_marks` the marks with no verdict yet, not
+/// length (what the owner approved and what it links to), by kind; `pending_marks` the marks with no verdict yet, not
 /// superseded (`marks?pending=1`).
 pub fn counts(s: &Store) -> Result<Value> {
     let (c, class) = s.cortex_with_classes()?;
@@ -878,8 +916,8 @@ pub fn counts(s: &Store) -> Result<Value> {
         "approved_observations": approved.len(), "pending_marks": pending, "marks": c.marks.len()}))
 }
 
-/// The labels that make an approved reading law for every seat (Noor, 3 Nov 2026: "approved
-/// readings labelled rule or preference load into every brief as LAW lines"; a Profile reading is how Blaze works, which every seat
+/// The labels that make an approved reading law for every seat (a seat, 3 Nov 2026: "approved
+/// readings labelled rule or preference load into every brief as LAW lines"; a Profile reading is how the owner works, which every seat
 /// needs as much as a rule).
 pub const LAW_LABELS: [&str; 3] = ["Rule", "Profile", "Preference"];
 
@@ -895,7 +933,7 @@ fn law_line(n: &Node) -> String {
     if end < pick.len() { format!("{}…", pick[..end].trim_end()) } else { pick.to_owned() }
 }
 
-/// `GET /cortex/law?top=n` (schema cortex-law/1): what Blaze approved and labelled Rule, Profile or Preference, one line each, the
+/// `GET /cortex/law?top=n` (schema cortex-law/1): what the owner approved and labelled Rule, Profile or Preference, one line each, the
 /// readings most linked to first, then the newest. Only a verdict that counts (his key, or attested for him); a superseded reading
 /// is out. `top` keeps the first n and `total` says how many there are.
 pub fn law(s: &Store, top: Option<usize>) -> Result<Value> {
@@ -926,8 +964,8 @@ pub fn nodes(s: &Store, room: Option<&str>, kind: Option<&str>, q: Option<&str>,
         .filter(|n| q.as_deref().is_none_or(|q| n.title.to_lowercase().contains(q) || n.aliases.iter().any(|a| a.to_lowercase().contains(q))))
         .filter(|n| all || in_cortex(n))
         .map(|n| {
-            // What the node holds in the cortex: the approved readings that link to it (Noor, 31 Oct 2026, read every entity as
-            // "0 approved marks": `approved` counts the old claim marks attached to a node, not Blaze's approved readings).
+            // What the node holds in the cortex: the approved readings that link to it (a seat, 31 Oct 2026, read every entity as
+            // "0 approved marks": `approved` counts the old claim marks attached to a node, not the owner's approved readings).
             let readings = n.inbound.iter().filter(|l| l.kind != "said-by" && approved.contains(l.from.as_str()))
                 .map(|l| l.from.as_str()).collect::<BTreeSet<_>>().len();
             let ms: Vec<&&Mark> = n.marks.iter().filter_map(|(id, _)| by_id.get(id.as_str())).collect();
@@ -970,7 +1008,7 @@ pub fn marks(s: &Store, room: Option<&str>, source: Option<&str>, pending: bool)
 }
 
 /// The marks a reader asks for: of a room, on a source message, and with `pending` only those still waiting for a verdict
-/// (not superseded, no verdict yet): what Blaze has to answer (27 Oct, live Brain cases).
+/// (not superseded, no verdict yet): what the owner has to answer (27 Oct, live Brain cases).
 pub fn marks_of<'a>(c: &'a Cortex, room: Option<&str>, source: Option<&str>, pending: bool) -> Vec<&'a Mark> {
     c.marks.iter()
         .filter(|m| room.is_none_or(|r| m.room == r) && source.is_none_or(|src| m.source["message"].as_str() == Some(src)))
@@ -992,6 +1030,7 @@ mod tests {
     #[test]
     fn law_lines_take_the_intent_else_the_first_line_and_cut_on_a_character() {
         let mut n = Node { nid: "x".into(), kind: "observation".into(), title: "the title".into(), aliases: vec![], wikidata: None, room: "cortex".into(),
+            revised_after_approval: vec![], proposed_labels: None, proposed_intents: None,
             minted_by: id(1), superseded_by: None, author: "brain".into(), minted_ms: 1, source: Value::Null, quote: Some("the quote".into()),
             form: String::new(), labels: vec!["Rule".into()], shape: String::new(), drafted_by: None,
             note: Some("FRAME: a ladder\nINTENT: Automate whatever is done twice.\nLINKS: m2155".into()), speaker: None, project: None,
@@ -1030,6 +1069,41 @@ mod tests {
         let kept = fold(&[ob(1, Some("Builds on prompt #12."), Some(&["Vision"])), ob(2, None, None)]);
         assert_eq!((node(&kept).note.as_deref(), node(&kept).labels.clone()), (Some("Builds on prompt #12."), vec!["Vision".to_owned()]),
             "a later record without the fields leaves them as they were");
+    }
+
+    #[test]
+    fn an_approval_covers_what_it_saw_and_a_later_relabel_waits_for_a_new_one() {
+        // Lex, 6 Nov 2026: an approval binds the source and quote; a later record may
+        // fix a note (flagged), but an Idea Blaze approved must never read as an approved Rule because someone relabelled it.
+        use serde_json::json as j;
+        let nid = observation_nid("OBS-cases-1", 0, 5);
+        let ob = |seq: i64, author: &str, note: &str, labels: &[&str]| obs(seq, author, "cortex:node", j!({"kind": "observation",
+            "title": "agents bid on tasks", "source": {"message": "OBS-cases-1", "start": 0, "end": 5}, "quote": "agents bid on tasks",
+            "note": note, "labels": labels, "intents": ["build"]}), &[]);
+        let approve = |seq: i64| obs(seq, "rocky", "cortex:verdict", j!({"target": nid, "verdict": "approve", "by": "blaze"}), &[]);
+        let node = |c: &Cortex| c.nodes.iter().find(|n| n.nid == nid).cloned().expect("the node");
+
+        // control: before any approval, a later record simply revises
+        let n = node(&fold(&[ob(1, "brain", "Builds on {A}.", &["Idea"]), ob(2, "brain", "Builds on {A}.", &["Rule"])]));
+        assert_eq!((n.labels.clone(), n.revised_after_approval.len(), n.proposed_labels.clone()), (vec!["Rule".to_owned()], 0, None));
+
+        // a spelling fix after the approve applies, stays approved, and says so
+        let n = node(&fold(&[ob(1, "brain", "Biulds on prompt 12.", &["Idea"]), approve(2), ob(3, "noor", "Builds on prompt 12.", &["Idea"])]));
+        assert_eq!(n.verdict.as_ref().map(|v| v.verdict.as_str()), Some("approve"));
+        assert_eq!(n.note.as_deref(), Some("Builds on prompt 12."));
+        assert_eq!(n.revised_after_approval, vec![j!({"field": "note", "by": "noor", "record": id(3), "at_ms": 1_003})]);
+        assert_eq!(n.labels, vec!["Idea"], "the labels did not change");
+
+        // a relabel after the approve is only a proposal: the node still reads as the approved Idea
+        let n = node(&fold(&[ob(1, "brain", "n", &["Idea"]), approve(2), ob(3, "noor", "n", &["Rule"])]));
+        assert_eq!(n.labels, vec!["Idea"], "never an approved Rule");
+        assert_eq!(n.proposed_labels, Some(vec!["Rule".to_owned()]));
+        assert_eq!(n.revised_after_approval[0]["field"], "labels");
+        assert_ne!(n.form, "Rule", "the form is read from the approved labels");
+
+        // a new approve covers the proposal
+        let n = node(&fold(&[ob(1, "brain", "n", &["Idea"]), approve(2), ob(3, "noor", "n", &["Rule"]), approve(4)]));
+        assert_eq!((n.labels.clone(), n.proposed_labels.clone(), n.revised_after_approval.len()), (vec!["Rule".to_owned()], None, 0));
     }
 
     #[test]

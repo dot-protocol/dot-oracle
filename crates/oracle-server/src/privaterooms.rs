@@ -1,4 +1,4 @@
-//! Private rooms (Blaze, 26 Oct 2026: Imran's room is read by "only him, Tara and me"). One owner-signed record, `private-rooms/1`,
+//! Private rooms (the owner, 26 Oct 2026: a seat's room is read by "only him, a seat and me"). One owner-signed record, `private-rooms/1`,
 //! under the face `[Private rooms]` in #oracle, holds the whole table `{room: [members]}`; the newest valid owner record is the table,
 //! kept in its own row (`private_rooms`) as `seat-rooms/1` is. A private room is closed to every seat that is not one of its members,
 //! studio seats included: its routes are refused, writes in it are refused, and every other answer is scrubbed of its records
@@ -95,6 +95,23 @@ pub fn scrub(v: Value, hidden: &BTreeSet<String>) -> Value {
         ),
         other => other,
     }
+}
+
+/// A graph answer (graph.rs) without the hidden rooms: their `room:<r>` nodes and every edge that touches one. The scrub drops
+/// objects that carry a room field, but a graph names a room in a node id and in edge ends (a seat's review of 6bfd99e, 15 Nov 2026).
+pub fn drop_rooms_from_graph(mut v: Value, hidden: &BTreeSet<String>) -> Value {
+    if hidden.is_empty() {
+        return v;
+    }
+    let ids: BTreeSet<String> = hidden.iter().map(|r| format!("room:{r}")).collect();
+    let names = |x: &Value, k: &str| x[k].as_str().is_some_and(|s| ids.contains(s));
+    if let Some(n) = v["nodes"].as_array_mut() {
+        n.retain(|x| !names(x, "id"));
+    }
+    if let Some(e) = v["edges"].as_array_mut() {
+        e.retain(|x| !names(x, "source") && !names(x, "target"));
+    }
+    v
 }
 
 #[cfg(test)]

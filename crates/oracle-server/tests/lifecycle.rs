@@ -1,13 +1,13 @@
 //! The code against its charts (src/lifecycle.rs). Random event sequences, from a fixed seed, run through the real
-//! derivations: `tasks::derive` for an obligation, `asks::asks_for` for an ask as one seat sees it. After every event the
+//! derivation: `asks::asks_for`, an ask as one seat sees it. After every event the
 //! state is read again; a change the chart has no edge for fails, and so does an edge no sequence ever took. The SCXML
 //! files beside the charts are checked to be what `lifecycle::scxml` writes, so the picture never drifts from the test.
 
 use ed25519_dalek::SigningKey;
 use oracle_proto::{pubkey_hex, Envelope, KeyAction, KeyEvent, Kind};
 use oracle_server::asks::{asks_for, StateFilter};
-use oracle_server::lifecycle::{scxml, Chart, Edge, ASK_FOR_SEAT, CHARTS, OBLIGATION};
-use oracle_server::store::{Observation, Principal, Scope, Store};
+use oracle_server::lifecycle::{scxml, Chart, Edge, ASK_FOR_SEAT, CHARTS};
+use oracle_server::store::{Principal, Scope, Store};
 use std::collections::BTreeSet;
 
 /// A small deterministic generator (an LCG): the same sequences on every run and every machine.
@@ -34,100 +34,6 @@ fn check(chart: &Chart, from: &str, event: &str, to: &str, trail: &[String], use
 fn every_edge_taken(chart: &Chart, used: &BTreeSet<Edge>) {
     let missing: Vec<&Edge> = chart.edges.iter().filter(|e| !used.contains(e)).collect();
     assert!(missing.is_empty(), "{}: edges the code never took (the chart allows more than the code does): {missing:#?}", chart.id);
-}
-
-// ── obligation ────────────────────────────────────────────────────────────────────────────────────────────────────────
-
-fn obs(seq: i64, author: &str, tags: Vec<String>) -> Observation {
-    Observation {
-        seq, id: format!("OBS-{seq}"), channel: "oracle".into(), author: author.into(), kind: "say".into(), content: "x".into(), cargo: None,
-        tags, created_ms: seq * 1000, authored_ms: None, pubkey: String::new(), sig: String::new(), envelope: 2,
-    }
-}
-
-const OB_EVENTS: [&str; 16] = [
-    "commit.holder", "commit.other", "result.holder", "result.other", "reply.holder", "verdict.approve.holder", "verdict.changes.holder",
-    "verdict.approve.other", "revision.implementer", "revision.other", "close.asker", "cancel.asker", "close.decider", "cancel.decider",
-    "close.other", "cancel.other",
-];
-
-#[test]
-fn an_obligation_moves_only_along_its_chart() {
-    let mut rng = Rng(0x0b1_1fe);
-    let mut used = BTreeSet::new();
-    // Closes end an obligation for good, so they are drawn a third as often as the rest: the long paths (approve, then a
-    // new revision) are reached too.
-    let weighted: Vec<&str> = OB_EVENTS.iter().flat_map(|e| std::iter::repeat_n(*e, if e.starts_with("close.") || e.starts_with("cancel.") { 1 } else { 3 })).collect();
-    for run in 0..1500 {
-        let kind = if run % 3 == 0 { "act" } else { "review" };
-        // rocky asks emmy; blaze decides; dinesh is a bystander. The implementer of a review is its asker, of an act its holder.
-        let implementer = if kind == "review" { "rocky" } else { "emmy" };
-        let mut msgs = vec![obs(1, "rocky", vec!["subject:x".into(), format!("ask:{kind}"), "to:emmy".into()])];
-        let (mut revs, mut trail) = (0usize, vec![format!("{kind} ask")]);
-        let state = |msgs: &[Observation]| {
-            let t = oracle_server::tasks::derive(msgs, &["blaze".to_string()], &Default::default());
-            t[0].obligations[0].state.clone()
-        };
-        let mut prev = state(&msgs);
-        assert_eq!(prev, OBLIGATION.initial);
-        for _ in 0..(4 + rng.pick(20)) {
-            let ev = weighted[rng.pick(weighted.len())];
-            let seq = msgs.len() as i64 + 1;
-            let cur = if revs == 0 { "r0".to_string() } else { format!("r{revs}") };
-            let (who, mut tags): (&str, Vec<String>) = match ev {
-                "commit.holder" => ("emmy", vec!["re:OBS-1".into(), "intent:commit".into()]),
-                "commit.other" => ("dinesh", vec!["re:OBS-1".into(), "intent:commit".into()]),
-                "result.holder" => ("emmy", vec!["re:OBS-1".into(), "intent:result".into()]),
-                "result.other" => ("dinesh", vec!["re:OBS-1".into(), "intent:result".into()]),
-                "reply.holder" => ("emmy", vec!["re:OBS-1".into()]),
-                "verdict.approve.holder" => ("emmy", vec![format!("rev:{cur}"), "verdict:approve".into()]),
-                "verdict.changes.holder" => ("emmy", vec![format!("rev:{cur}"), "verdict:changes".into()]),
-                "verdict.approve.other" => ("dinesh", vec![format!("rev:{cur}"), "verdict:approve".into()]),
-                "revision.implementer" | "revision.other" => {
-                    let who = if ev == "revision.other" { "dinesh" } else { implementer };
-                    let mut t = vec!["intent:result".to_string(), format!("rev:r{}", revs + 1)];
-                    if revs > 0 {
-                        t.push(format!("prev:r{revs}"));
-                    }
-                    if ev == "revision.implementer" {
-                        revs += 1;
-                    }
-                    (who, t)
-                }
-                "close.asker" => ("rocky", vec!["closes:OBS-1".into()]),
-                "cancel.asker" => ("rocky", vec!["closes:OBS-1".into(), "done:cancelled".into()]),
-                "close.decider" => ("blaze", vec!["closes:OBS-1".into()]),
-                "cancel.decider" => ("blaze", vec!["closes:OBS-1".into(), "done:cancelled".into()]),
-                "close.other" => ("dinesh", vec!["closes:OBS-1".into()]),
-                "cancel.other" => ("dinesh", vec!["closes:OBS-1".into(), "done:cancelled".into()]),
-                _ => unreachable!(),
-            };
-            tags.push("subject:x".into());
-            msgs.push(obs(seq, who, tags));
-            trail.push(ev.to_string());
-            let next = state(&msgs);
-            check(&OBLIGATION, &prev, ev, &next, &trail, &mut used);
-            prev = next;
-        }
-    }
-    every_edge_taken(&OBLIGATION, &used);
-}
-
-#[test]
-fn a_new_revision_reopens_a_finished_review_as_far_as_its_holder_had_got() {
-    let st = |msgs: &[Observation]| oracle_server::tasks::derive(msgs, &["blaze".to_string()], &Default::default())[0].obligations[0].state.clone();
-    let tag = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    let ask = obs(1, "rocky", tag(&["subject:x", "ask:review", "to:emmy"]));
-    let r1 = obs(2, "rocky", tag(&["subject:x", "intent:result", "rev:r1"]));
-    let ok = obs(3, "emmy", tag(&["subject:x", "rev:r1", "verdict:approve"]));
-    let r2 = obs(4, "rocky", tag(&["subject:x", "intent:result", "rev:r2", "prev:r1"]));
-    assert_eq!(st(&[ask.clone(), r1.clone(), ok.clone()]), "done");
-    assert_eq!(st(&[ask.clone(), r1.clone(), ok.clone(), r2.clone()]), "open", "done --revision.implementer--> open");
-    let commit = obs(3, "emmy", tag(&["subject:x", "re:OBS-1", "intent:commit"]));
-    let ok4 = obs(4, "emmy", tag(&["subject:x", "rev:r1", "verdict:changes"]));
-    let r2b = obs(5, "rocky", tag(&["subject:x", "intent:result", "rev:r2", "prev:r1"]));
-    assert_eq!(st(&[ask.clone(), r1.clone(), commit.clone(), ok4.clone()]), "changes");
-    assert_eq!(st(&[ask, r1, commit, ok4, r2b]), "owned", "changes --revision.implementer--> owned");
 }
 
 // ── ask, as one seat sees it ──────────────────────────────────────────────────────────────────────────────────────────

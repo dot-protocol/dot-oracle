@@ -363,8 +363,15 @@ fn rejudge(c: &Connection, root: i64) -> Result<()> {
     c.execute("DELETE FROM vote WHERE msg_seq IN (SELECT seq FROM msg WHERE root_seq=?1)", params![root])?;
     c.execute("DELETE FROM mark WHERE msg_seq IN (SELECT seq FROM msg WHERE root_seq=?1)", params![root])?;
 
-    // Who withdrew what, for the marks and votes still standing.
-    let archived: HashSet<&str> = all.iter().flat_map(|r| tag_targets(&r.tags, &["archives:"])).collect();
+    // Who withdrew what, for the marks and votes still standing: a mark or a vote is withdrawn only by its own author, the
+    // trust root or the room's owner (crate::withdraw); another seat's archives: leaves it standing.
+    let authority = crate::withdraw::Authority::new(c)?;
+    let row_by_id: HashMap<&str, &Row> = all.iter().map(|r| (r.id.as_str(), *r)).collect();
+    let archived: HashSet<&str> = all
+        .iter()
+        .flat_map(|r| tag_targets(&r.tags, &["archives:"]).map(move |t| (r, t)))
+        .filter_map(|(r, t)| row_by_id.get(t).filter(|target| authority.may(&r.author, &target.author, &target.channel)).map(|_| t))
+        .collect();
     // Marks, votes and owners: each is a tag on a later message that points at a member.
     let mut marks: BTreeMap<(i64, String, &'static str), i64> = BTreeMap::new();
     let mut votes: BTreeMap<(i64, String, String), (i64, String, i64)> = BTreeMap::new();

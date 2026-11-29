@@ -143,9 +143,13 @@ fn a_seat_reads_its_own_lists_and_only_a_registered_gateway_reads_anyone_elses()
     // an ordinary agent token, enforcing: refused, and audited as refused
     let e = ask("dinesh", "blaze", "asks", true).unwrap_err();
     assert!(matches!(&e, StoreError::Forbidden(m) if m.contains("dinesh may not read blaze's asks")), "{e:?}");
+    // the owner reads anyone's lists, enforcing or not, and the read is audited as permitted (7 Nov 2026: the Bridge and
+    // the inbox are his view of what every seat owes him; the flip to enforce must not blind them)
+    ask("blaze", "dinesh", "asks", true).unwrap();
+    assert!(s.cross_seat_audit(10).unwrap().iter().any(|r| r.caller == "blaze" && r.target == "dinesh" && r.permitted && !r.enforced), "the owner's read is audited as permitted");
     // audit mode lets it through and records what enforcing would have done
     ask("dinesh", "blaze", "asked", false).unwrap();
-    let rows = s.cross_seat_audit(10).unwrap();
+    let rows: Vec<_> = s.cross_seat_audit(10).unwrap().into_iter().filter(|r| r.caller == "dinesh").collect();
     assert_eq!((rows[0].caller.as_str(), rows[0].route.as_str(), rows[0].target.as_str(), rows[0].permitted, rows[0].enforced), ("dinesh", "asked", "blaze", false, false), "let through in audit mode, recorded as not permitted");
     assert_eq!((rows[1].permitted, rows[1].enforced), (false, true), "the enforced refusal is recorded as refused");
     // nobody becomes a gateway by asking: only the registry does, and only for a seat with a key and known routes

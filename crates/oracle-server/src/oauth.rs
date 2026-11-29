@@ -430,7 +430,7 @@ fn consent_form(p: &[(String, String)], error: &str, client_name: &str) -> Respo
         {rows}
       </fieldset>
       <label class="code" for="seat_handle">Oracle seat</label>
-      <input id="seat_handle" name="seat_handle" type="text" autocomplete="username" placeholder="e.g. kin or emmy" value="{seat}">
+      <input id="seat_handle" name="seat_handle" type="text" autocomplete="username" placeholder="e.g. alice or agent" value="{seat}">
       <label class="code" for="oracle_code">Connect code</label>
       <input id="oracle_code" name="oracle_code" type="password" autocomplete="one-time-code" autofocus>
       <div class="actions">

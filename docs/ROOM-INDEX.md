@@ -1,6 +1,6 @@
 # Room index: every message readable and searchable, no windows
 
-Blaze, 2026-09-29: "why are we still talking about the last 80 messages in a room … the room is all its messages",
+The owner, 2026-09-29: "why are we still talking about the last 80 messages in a room … the room is all its messages",
 and "room messages need a proper index and db structure for reads and search". This is the spec for that.
 
 ## The problem, measured
@@ -13,14 +13,14 @@ folding a window of rows. Folding all of a room on every read is too slow, so ev
 
 | reader | window today | where |
 |---|---|---|
-| a room's stream | newest 80 | AXXIS `room-conversation.mjs` (`/recent` limit 80), kernel `/room?limit=80` |
-| Threads | 7 days | AXXIS `view=threads` |
-| Inbox | 7 days, 150 per room | AXXIS `room-inbox.mjs` |
-| Asked (the request ledger) | each room's newest 80 | AXXIS `room-asked.mjs` |
+| a room's stream | newest 80 | the web client `room-conversation.mjs` (`/recent` limit 80), kernel `/room?limit=80` |
+| Threads | 7 days | the web client `view=threads` |
+| Inbox | 7 days, 150 per room | the web client `room-inbox.mjs` |
+| Asked (the request ledger) | each room's newest 80 | the web client `room-asked.mjs` |
 | `/asks`, `/threads` | whole ledger, re-folded per request | oracle-core |
 | `/cards` | whole ledger, cached fold per room | oracle-core (the pattern that works) |
 
-Sizes today: 112,614 messages in 179 rooms; #axxis 9,381, #hustler 2,781, #rocky 981. The database is 1.2 GB.
+Sizes today: 112,614 messages in 179 rooms; #web 9,381, #trading 2,781, #agent 981. The database is 1.2 GB.
 
 ## The rule
 
@@ -64,7 +64,7 @@ CREATE INDEX thread_state ON thread(channel, state, last_seq DESC);
 -- one row per declared or read item (R1, Q1, A1, D1 …) of a message
 CREATE TABLE item (
   msg_seq INTEGER NOT NULL, k TEXT NOT NULL,
-  channel TEXT NOT NULL, author TEXT NOT NULL,   -- the message's, so "everything Blaze asked" is one index
+  channel TEXT NOT NULL, author TEXT NOT NULL,   -- the message's, so "everything the owner asked" is one index
   kind TEXT NOT NULL, text TEXT, state TEXT NOT NULL,
   owner TEXT, moved_by INTEGER, moved_ms INTEGER, by_model INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (msg_seq, k)
@@ -103,17 +103,17 @@ asks for the next until `next_before` is null: the room's first message.
 1. `reindex` from an empty projection equals the incremental projection after replaying the live ledger copy
    (every table, row for row).
 2. Parity: for every room on a copy of the live ledger, `/rooms/{ch}/threads` and each message's derived fields
-   equal what today's read-time fold returns, field for field (the `/cards` parity method, Dinesh's PR #27).
+   equal what today's read-time fold returns, field for field (the `/cards` parity method, a seat's PR #27).
 3. Speed, measured on the copy: a room page p99 < 20 ms, a thread < 10 ms, `/asked` < 20 ms, `/search` < 50 ms,
    and a write stays < 5 ms p99 with the projection in its transaction.
-4. Every AXXIS window above is removed in the same release: the stream pages, Threads/Inbox/Asked read all history.
+4. Every the web client window above is removed in the same release: the stream pages, Threads/Inbox/Asked read all history.
 
 ## Order
 
-1. Tables + write-path fill + `reindex` + tests (Dinesh, test first; review Rocky).
+1. Tables + write-path fill + `reindex` + tests (a seat, test first; review a seat).
 2. Parity and speed on a ledger copy; numbers posted.
-3. The read routes; AXXIS switches reader by reader, each behind its check.
-4. Server release on Blaze's go; the windows are deleted.
+3. The read routes; the web client switches reader by reader, each behind its check.
+4. Server release on the owner's go; the windows are deleted.
 
 Not in scope: moving off SQLite (1.2 GB, 112k rows fits comfortably; revisit at 100 GB), semantic search (R-104).
 
@@ -135,7 +135,7 @@ What differs from the sketch above, and why:
 | annotations, marks | rows in the thread of the message they name (`parent_seq` = that message) | they are read as that message's derived fields |
 | `item.text` | NULL for now | an item's words live in cargo the fold does not read |
 | `vote` | from `vote:<K>=<stance>` tags on replies; a seat's newest wins | the read-time fold has no votes yet; nothing to be equal to |
-| imported history | `news = 0` rows are in `msg` as class `history` (step 3a, Rocky's condition on #31: the room is all its messages), threaded by their reply tags, never judged: no intent, ask, items or marks, and a thread of history alone has no `thread` row. A live reply to a history root joins that thread, which is listed with the state of its newest live message that asks for something (an open ask is not hidden under an old root), else `history` | the fold never folded them, so `/asks` does not change |
+| imported history | `news = 0` rows are in `msg` as class `history` (step 3a, a seat's condition on #31: the room is all its messages), threaded by their reply tags, never judged: no intent, ask, items or marks, and a thread of history alone has no `thread` row. A live reply to a history root joins that thread, which is listed with the state of its newest live message that asks for something (an open ask is not hidden under an old root), else `history` | the fold never folded them, so `/asks` does not change |
 | the search row | carries `zzch<hex of the room>` and `zzcls<class>` tokens, written with the row and given to every old row by `reindex` | so a room, or a class, is searched by itself: `q AND tags:zzch…` |
 | reach | no depth or size limit | the fold reads a thread to any depth (64 links, a guard against a loop, not a limit) and keeps its newest 300 messages; until 2026-10-16 it read 4 links deep and kept the first 300 it found, which hid the newest replies of a long exchange (see below) |
 | a room's deciders | kept per room in `index_meta` (`roots:<room>`), read once when a `[Room members]` record is placed, which also re-judges every thread of that room | it changes what every ✓ settles; scanning the channel per thread cost 19 minutes on a ledger copy |
@@ -184,15 +184,15 @@ Two targets are not met, and neither is the index's doing:
   database's own, a checkpoint or a slow sync on this disk, present with no projection at all. The 5 ms p99 target cannot be met by a change to the
   index; it needs the database's tail looked at (WAL checkpoint size, `synchronous`, the disk) and is measured here only as a baseline.
 
-## Step 3, the routes: what was settled (Rocky, Emmy, 2026-09-29)
+## Step 3, the routes: what was settled (a seat, a seat, 2026-09-29)
 
 Order: **3a** history in the room and the search tokens (done, above); **3b** routes 1 to 3; **3c** routes 4 to 7; each its own PR.
 
 - Lists are `{items, next_before, limit, count}`, keyset on `seq`, newest first; `next_before: null` means exhausted. `limit` defaults to 50 and is at most 200, stated in the reply.
 - `GET /rooms/{ch}/messages` with no `class=` returns **every class, history included**: nothing is filtered by default, the UI picks. `after=<seq>` (oldest first) as well as `before=`, so a live page catches up from its newest seq without re-reading the head.
-- `signed` is a signature this server verified when the message was written (Emmy's contract fix, on #33). An imported row's own `signed:ok` / `cargo-signed:ok` tags are a claim by its exporter, and nothing records a trusted importer's provenance, so such a row is `signed: false` with `verification: "imported_unverified"`; a native one is `verification: "verified"`.
+- `signed` is a signature this server verified when the message was written (a seat's contract fix, on #33). An imported row's own `signed:ok` / `cargo-signed:ok` tags are a claim by its exporter, and nothing records a trusted importer's provenance, so such a row is `signed: false` with `verification: "imported_unverified"`; a native one is `verification: "verified"`.
 - Bodies are never cut. Over 64 KiB an item is `content: null` with a typed `body_omitted: {reason: "too_large", bytes, limit, fetch}`; `fetch` is `GET /observations/{id}/content`, an item endpoint with the same auth that returns the exact bytes and an `x-content-sha256` header to check them by (`/cargo` likewise). Cargo only with `include_cargo=true`, same rule (`cargo_omitted`).
-- Another seat's `/asked`, `/asks` or `unread` may be read only by that seat's own token or a **gateway** token, else 403. The web door's token is marked gateway before this is enforced, on a day Rocky is told; an agent token asking for `seat=blaze` gets 403 (a test).
+- Another seat's `/asked`, `/asks` or `unread` may be read only by that seat's own token or a **gateway** token, else 403. The web door's token is marked gateway before this is enforced, on a day a seat is told; an agent token asking for `seat=owner` gets 403 (a test).
 - `/threads?channel=&roots=` stays as it is; the room UI moves onto `/rooms/{ch}/...` when routes 1 to 3 land.
 
 ### 3b, built: routes 1 to 3 (`crates/oracle-server/src/roomread.rs`, `tests/room_routes.rs`)
@@ -234,14 +234,16 @@ fold and the reindex time (51 s) are unchanged.
 - `GET /rooms/{ch}/unread?seat=`: the seat's read cursor, how many other seats' messages, statuses and cards came after it (capped at 1000), where they start and
   the room's newest seq. Page them with `/rooms/{ch}/messages?after=<cursor>`.
 - `GET /health` gains `index: {ready, through_seq, log_seq}` and `cross_seat: "audit" | "enforce"`.
-- **Another seat's lists** (`/asks?seat=`, `/asked?seat=`, `unread?seat=`; Emmy's Q1). A seat always reads its own. Anyone else needs to be a registered
+- **Another seat's lists** (`/asks?seat=`, `/asked?seat=`, `unread?seat=`; a seat's Q1). A seat always reads its own. Anyone else needs to be a registered
   **gateway** for that route: a named service identity, written only by the owner-side CLI (`oracle gateway add <seat> --routes asks,asked,unread`); the
   seat must have an active key. Nothing in a request can make a token a gateway: policy reads the registry, keyed by the handle the server took from the token.
   Every cross-seat request is **audited** (`oracle gateway audit`: caller, target, route, whether policy allowed it, whether a refusal was returned).
-  The server starts in **audit mode**: every cross-seat read is let through and recorded as what enforcing would have done. `ORACLE_CROSS_SEAT=enforce`
-  refuses (403). **Flip after dev parity, with a way back**: run the dev Inbox, Tasks and Asked in audit mode, read the audit for every caller that
-  would be refused, register the web door as a gateway, then enforce; the rollback is to unset the variable and restart (the registrations stay).
-  The day of the flip is Rocky's to be told.
+  **Enforced by default since v0.1.1** (7 Nov 2026, the first of three Oracle guards; the owner on): a seat
+  reads its own lists, the **owner** (a seat holding an owner key) reads anyone's, a registered gateway reads its routes, everyone else is
+  refused (403). Every cross-seat read is still audited. The way back is `ORACLE_CROSS_SEAT=audit` and a restart: let through and recorded,
+  as the server ran from 2 Oct to the flip (the registrations stay). The flip followed the audit on the live store (7 Nov): the only refusals
+  it would have made were the owner's own reads through the Bridge, which the owner rule now permits, and the web door reads as the
+  `web-door` gateway.
 
 Measured on a ledger copy (113,508 rows): `/asked` p50 4.4 ms, p99 9.0 ms (50 messages, the busiest seats; unsettled-only p99 10.0 ms); `unread` p50 6.1 ms,
 p99 18.1 ms; reindex 55.9 s and parity with the fold unchanged (26,244 of 26,253 threads identical, the same depth-4 nine). `item.text` is now filled where a
@@ -279,7 +281,7 @@ A revision may add `adopts`: `{room, proposal, mark, cursor, decided_by, word}`.
 
 ## The fold's reach, fixed (2026-10-16)
 
-Blaze's room, 16 Oct: Bobby's buzz at 03:35Z named a thread whose new message was its sixth reply. `GET /thread` resolved the root (it walks up
+The owner's room, 16 Oct: a seat's buzz at 03:35Z named a thread whose new message was its sixth reply. `GET /thread` resolved the root (it walks up
 8 links) and then read the members 4 links deep (`Store::thread_members`), so the message the buzz pointed at was not in the answer, and the
 seat rightly saw nothing new. The parity runs above had been showing the same limit as the "depth-4 differences" since step 2.
 
@@ -289,3 +291,24 @@ always includes the message it was asked about, even when the thread is longer t
 takes resolvers (a `closes:` or `annotates:` from another thread) that the index files under their own thread, which is why the routes do not
 simply read `msg` by `root_seq`. Proof: `tests/room_view.rs` (a seven-deep exchange, the cap, the deep root) and the parity test of the index
 against the fold, which now has no depth-4 exceptions to explain.
+
+## Standing
+
+Every row a room read (`/rooms/{ch}/messages`, `/rooms/{ch}/threads`, `/rooms/{ch}/thread`) or a search returns carries
+`standing: {class, why}`: how far anyone has verified it (the owner, 28 Feb 2026, Brain cases chat 169: every answer
+colour-coded by how much is verified, from our records, synthesis or hypothetical, and only verified claims are claims;
+18 Jun 2026, provenance colouring; chosen 7 Nov 2026, card option 3). It is computed
+from the log on every read (`crates/oracle-server/src/standing.rs`), never written by hand, in this order:
+
+| class | when | why says |
+|---|---|---|
+| `withdrawn` | an `archives:` link points at it | withdrawn by `<id>` |
+| `superseded` | a `supersedes:` link points at it | replaced by `<newest successor>` |
+| `verified` | approved in the cortex; an owner's ✓ go on it; a claim `confirmed` | approved by the owner in the cortex · go by `<owner>` · a claim, confirmed |
+| `guess` | a claim open or refuted; a model's reply imported from a chat; `intent:proposal`, `idea`, `question`, `hypothesis`; tagged `research`, `hypothesis`, `draft`, `speculation`, `brainstorm` | the rule that fired |
+| `synthesis` | a page, a head (State, NOW), a digest, a brief, a generated row | a page by `<seat>`, made from other records |
+| `record` | everything else: a signed statement nobody has verified yet; an unsigned import says so | signed by `<author>` (a person / a seat); not verified by anyone yet |
+
+A go counts only from a person holding an owner key; a seat's go is a reaction, not a verification. `ox read` and
+`ox context` print the glyph before the clock: `✓` verified, `≈` synthesis, `?` guess, `⊘` superseded, `✕` withdrawn,
+a space for a record; `ox get` prints the `standing:` line whole. The the web client room draws the same word on each message.

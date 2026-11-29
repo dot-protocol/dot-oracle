@@ -93,3 +93,26 @@ fn cached_fold_http_wires_cursors_identity_writes_and_metrics() {
     let hits=s.app.folds.hits(); put(&s,"blaze",1,"new write");
     assert_eq!(s.get(&s.rocky,"/fold",None).1["returned"],1);assert_eq!(s.app.folds.hits(),hits);
 }
+
+#[test]
+fn route_timings_separate_heavy_wait_lane_wait_and_execution() {
+    let s = start();
+    let held = s.app.heavy.clone().try_acquire_many_owned(s.app.heavy.available_permits() as u32).unwrap();
+    let release = std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(250)); drop(held); });
+    assert_eq!(s.get(&s.rocky, "/asks", None).0, 200);
+    release.join().unwrap();
+    let held = s.app.lanes.clone().try_acquire_many_owned(s.app.lanes.available_permits() as u32).unwrap();
+    let release = std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(250)); drop(held); });
+    assert_eq!(s.get(&s.rocky, "/whoami", None).0, 200);
+    release.join().unwrap();
+    let m = s.get(&s.rocky, "/metrics/routes", None).1;
+    let row = |path| m["routes"].as_array().unwrap().iter().find(|r| r["path"] == path && r["method"] == "GET").unwrap();
+    let asks = &row("/asks")["phases"];
+    let who = &row("/whoami")["phases"];
+    assert!(asks["heavy_wait"]["p95_ms"].as_u64().unwrap_or(0) >= 100, "heavy wait must be visible separately: {asks}");
+    assert!(who["lane_wait"]["p95_ms"].as_u64().unwrap_or(0) >= 100, "lane wait must be visible separately: {who}");
+    assert_eq!(who["heavy_wait"]["operations"], 0, "another route's heavy wait must not leak here");
+    assert!(asks["run"]["operations"].as_u64().unwrap() > 0);
+    assert_eq!(asks["run"]["operations"], asks["blocking_queue"]["operations"]);
+    assert_eq!(asks["heavy_wait"]["samples"], 1);
+}

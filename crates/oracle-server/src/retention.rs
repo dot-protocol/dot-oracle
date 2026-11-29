@@ -1,4 +1,4 @@
-//! Retention (Blaze, 27 Oct 2026: "the feeds room in oracle, make it delete its messages after 48 hours"). One owner-signed record,
+//! Retention (the owner, 27 Oct 2026: "the feeds room in oracle, make it delete its messages after 48 hours"). One owner-signed record,
 //! `retention/1`, under the face `[Retention]` in #oracle, holds the table `{room: {ttl_hours}}`; the newest valid owner record is the
 //! table, kept in its own row (`retention`) as `private-rooms/1` is. A record written into a room with a rule and no `expires:` tag of
 //! its own gets `expires_ms = created + ttl`, so it leaves every read when its time is up (docs/ARCHIVE.md); records already in the

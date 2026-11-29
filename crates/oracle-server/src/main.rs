@@ -2,13 +2,14 @@
 
 //! `oracle` — run and administer an Oracle.
 //!
-//!   oracle init  --owner blaze        create the database, the owner key and its token
+//!   oracle init  --owner owner        create the database, the owner key and its token
 //!   oracle serve                      serve the HTTP API
-//!   oracle seat add rocky             register a seat (signed by the owner key)
-//!   oracle token new rocky            mint another token for a seat
+//!   oracle seat add agent             register a seat (signed by the owner key)
+//!   oracle token new agent            mint another token for a seat
 //!
 //! A minted token is written to a new file, mode 0600, and only its path is printed (`token_file`).
 
+mod backup;
 mod up;
 
 use anyhow::{bail, Context, Result};
@@ -49,6 +50,21 @@ enum Cmd {
         /// Where the owner's token is written (a new file, mode 0600). Default: keys/<owner>.token.
         #[arg(long)]
         token_file: Option<PathBuf>,
+    },
+    /// Copy this Oracle while it runs (src/backup.rs): SQLite's online backup of oracle.db, and of the vectors when present,
+    /// each checked before it is named, with a receipt beside it. Keys are named, not copied: keep the owner key offline.
+    Backup {
+        /// The folder the backup goes in (created, private, when missing). Each run adds oracle-<UTC stamp>.db and its .json.
+        dir: PathBuf,
+    },
+    /// Put a backup back (src/backup.rs). The backup is checked first; refused while a process has the database open, or when
+    /// this home's owner key is not the backup's owner. What it replaces is kept as `*.before-restore-<stamp>`.
+    Restore {
+        /// The backup's .db file, as `oracle backup` printed it; a .vectors.db beside it is restored too.
+        backup: PathBuf,
+        /// Replace the database this home already holds (kept under a new name, never deleted).
+        #[arg(long)]
+        replace: bool,
     },
     /// One command from nothing to a working Oracle with your agents connected (src/up.rs): owner key, an agent seat, the server as a
     /// per-user service, ox, then each agent found here over MCP. Shows the plan and asks first; --plan changes nothing.
@@ -133,9 +149,9 @@ enum Cmd {
         /// Arms to run, a subset of the pin's; default every arm in the pin.
         #[arg(long = "arm")]
         arms: Vec<String>,
-        /// Seats whose pin is trusted.
-        #[arg(long, default_value = "blaze,rocky,emmy")]
-        trust: String,
+        /// Seats whose pin is trusted, comma separated; needed to read a pin (not for --probe).
+        #[arg(long)]
+        trust: Option<String>,
         /// The SEO terms file, hashed and checked against the pin's terms_sha256 when the pin has one.
         #[arg(long)]
         terms: Option<PathBuf>,
@@ -154,16 +170,16 @@ enum Cmd {
         #[arg(long)]
         split: Option<String>,
         /// Write what the pin's rerank arms send out (ids, rooms, counts; no text) to this file, mode 0600, and run
-        /// nothing else: no reranker call (Emmy).
+        /// nothing else: no reranker call.
         #[arg(long)]
         egress_inventory: Option<PathBuf>,
     },
-    /// A name a seat once used stands for that seat (card seat-alias-migration): `oracle alias set emmy-core emmy`. One owner-signed record in #oracle, no second signer.
+    /// A name a seat once used stands for that seat (card seat-alias-migration): `oracle alias set alice-old alice`. One owner-signed record in #oracle, no second signer.
     Alias {
         #[command(subcommand)]
         cmd: AliasCmd,
     },
-    /// Who may read other seats' asks, asked and unread (docs/ROOM-INDEX.md, Emmy's Q1): named service identities, never self-declared.
+    /// Who may read other seats' asks, asked and unread (docs/ROOM-INDEX.md): named service identities, never self-declared.
     Gateway {
         #[command(subcommand)]
         cmd: GatewayCmd,
@@ -210,6 +226,38 @@ enum Cmd {
         /// The Time Machine database to read (no default: the deployment names it).
         #[arg(long, env = "TIMEMACHINE_DB")]
         chats_db: PathBuf,
+    },
+    /// The recall-quality gauge on a frozen store (tools/use-bench/RECALL-QUALITY.md, src/recall_quality.rs). Load a snapshot
+    /// with `tools/use-bench/freeze-store.sh load <id> <run-dir>`, then run with ORACLE_HOME=<run-dir> and
+    /// ORACLE_VEC_DB=<run-dir>/vectors.db. Every case is asked as `GET /search?q=&limit=k` asks it; the hits file (Gauge's
+    /// rq_score.py scores it) and, with --out, the scored file `/health` reads are written by rename; --guard fails on a
+    /// case that left rank 1 or a lower cov or nDCG than the baseline. Refuses a home whose files do not match their
+    /// manifest, and an embedder that is not the one the vectors were built with.
+    RecallQuality {
+        /// The pinned set: one `{"q", "expect", "code"}` per line (tools/use-bench/gold100-single.jsonl).
+        #[arg(long)]
+        set: PathBuf,
+        /// The page: what a reader gets.
+        #[arg(long, default_value_t = 10)]
+        k: u32,
+        /// The candidate pool: the same search at this limit, what a re-ranker could still lift onto the page.
+        #[arg(long, default_value_t = 100)]
+        pool: u32,
+        /// The hits file: one header line (run-level fields) and one line per case.
+        #[arg(long)]
+        hits: PathBuf,
+        /// The scored file (rq_score.py's per-query lines and `_agg`), e.g. ORACLE_RECALL_QUALITY_FILE.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// A baseline scored file: fail when a case first there is not first now, or cov or nDCG fell.
+        #[arg(long)]
+        guard: Option<PathBuf>,
+        /// How approved records place (an arm): lead (the default), boost or off.
+        #[arg(long)]
+        approved: Option<String>,
+        /// The lexical re-score over the first 100 candidates (an arm): lexical (S inside a band) or lexical-nos.
+        #[arg(long)]
+        rescore: Option<String>,
     },
     /// Delete a room or move its messages into another (src/rooms.rs). Reports what it would do unless `--yes`. The
     /// running server keeps a cached board per room: prefer `POST /admin/rooms` against a live server, or restart it after.
@@ -356,6 +404,13 @@ enum TokenCmd {
         #[arg(long)]
         token_file: Option<PathBuf>,
     },
+    /// Revoke one token of a seat: the one whose value is in --file. The seat and its other tokens keep working.
+    Revoke {
+        handle: String,
+        /// The file that holds the token to revoke (its value is read, hashed and never printed).
+        #[arg(long)]
+        file: PathBuf,
+    },
 }
 
 fn db_path(home: &Path) -> String {
@@ -366,9 +421,9 @@ fn key_path(home: &Path, handle: &str) -> PathBuf {
     home.join("keys").join(format!("{handle}.key"))
 }
 
-/// A minted token goes into a new file, mode 0600, never to stdout (Blaze, 31 Oct 2026: `seat add` printed Pythia's token,
+/// A minted token goes into a new file, mode 0600, never to stdout (the owner, 31 Oct 2026: `seat add` printed a seat's token,
 /// it reached a log, and the seat had to be revoked). The file is created before anything else changes, so a path that
-/// cannot be written fails with the seat untouched (Emmy's review of 2b1cc32), and it is never overwritten: an existing
+/// cannot be written fails with the seat untouched (a seat's review of 2b1cc32), and it is never overwritten: an existing
 /// one is an unused token or a seat's live one. If the command fails after the file was made, the empty file is removed.
 /// `ox setup --token-file` reads it; delete it after.
 struct TokenFile {
@@ -437,6 +492,13 @@ fn main() -> Result<()> {
             cli.home = PathBuf::from(h).join(".oracle-node");
         }
     }
+    // Before the store is opened: a backup reads the live file read-only, and a restore must find it closed (src/backup.rs).
+    if let Cmd::Backup { dir } = &cli.cmd {
+        return backup::backup(&cli.home, dir, now_ms());
+    }
+    if let Cmd::Restore { backup: from, replace } = &cli.cmd {
+        return backup::restore(&cli.home, from, *replace, now_ms());
+    }
     // Before the store is opened: `terms` reads two databases read-only and must not create or migrate a home.
     if let Cmd::Terms { out, top, oracle_db, chats_db } = &cli.cmd {
         let started = std::time::Instant::now();
@@ -474,6 +536,12 @@ fn main() -> Result<()> {
     }
     #[cfg(not(unix))]
     let _ = fresh_home;
+    // The frozen run checks its files against their manifest before the store is opened, for the same reason.
+    let frozen = if matches!(cli.cmd, Cmd::RecallQuality { .. }) {
+        Some(oracle_server::recall_quality::snapshot_of(&cli.home).map_err(|e| anyhow::anyhow!(e))?)
+    } else {
+        None
+    };
     // The scoreboard hashes the files it reads before the store is opened: opening may checkpoint and change them.
     let snapshot = if matches!(cli.cmd, Cmd::Scoreboard { .. }) {
         let vec_db = std::env::var("ORACLE_VEC_DB").ok().filter(|p| !p.is_empty());
@@ -489,7 +557,7 @@ fn main() -> Result<()> {
     let err = |e: oracle_server::store::StoreError| anyhow::anyhow!(e.to_string());
 
     match cli.cmd {
-        Cmd::Up { .. } => unreachable!("handled before the store is opened"),
+        Cmd::Up { .. } | Cmd::Backup { .. } | Cmd::Restore { .. } => unreachable!("handled before the store is opened"),
         Cmd::Init { owner, token_file: given } => {
             let reserved = TokenFile::reserve(&cli.home, &owner, given)?;
             let path = key_path(&cli.home, &owner);
@@ -608,6 +676,22 @@ fn main() -> Result<()> {
                     "oracle {} listening on http://{bind}",
                     env!("CARGO_PKG_VERSION")
                 );
+                // What every store connection runs with, read back (SQLite caps mmap_size at its compiled maximum), and what
+                // the page caches may cost beside the heap against the cgroup's limit (store/mod.rs SqliteTuning::DEFAULT).
+                let settings = store.sqlite_settings();
+                eprintln!("oracle store: sqlite {}", settings.as_ref().map(|v| v.to_string()).unwrap_or_else(|e| format!("settings unreadable: {e}")));
+                let tuning = oracle_server::store::SqliteTuning::from_env();
+                let budget = oracle_server::store::cache_budget(store.connections(), tuning.cache_kib, oracle_server::store::heap_bytes(), oracle_server::store::cgroup_memory_max());
+                eprintln!("oracle store: {}", budget.line);
+                if let Ok(v) = &settings {
+                    let (asked, got) = (tuning.mmap_bytes, v["mmap_size"].as_u64().unwrap_or(0));
+                    if asked > got {
+                        eprintln!("oracle store: mmap_size asked {asked}, read back {got} (this SQLite's compiled cap); past it the file is read through pread");
+                    }
+                }
+                if budget.warn {
+                    eprintln!("oracle store: WARNING {} (more than a third of the limit): lower ORACLE_SQLITE_CACHE_KIB or raise MemoryMax", budget.line);
+                }
                 let mut app = App::new(store);
                 // The tools at POST /mcp call back through this same door, as the caller.
                 app.self_url = format!("http://{}", listener.local_addr().map(|a| a.to_string()).unwrap_or(bind.clone()));
@@ -839,6 +923,15 @@ fn main() -> Result<()> {
                 let tpath = reserved.fill(&token)?;
                 println!("token   {}   (mode 0600; never printed)", tpath.display());
             }
+            TokenCmd::Revoke { handle, file } => {
+                let raw = std::fs::read_to_string(&file)?;
+                let token = raw.lines().map(str::trim).find(|l| l.starts_with("orc_")).unwrap_or(raw.trim());
+                if store.revoke_token(&handle, token, now_ms()).map_err(err)? {
+                    println!("revoked one token of {handle} (the one in {})", file.display());
+                } else {
+                    bail!("no live token of {handle} matches {}", file.display());
+                }
+            }
         },
         Cmd::Import { file } => {
             use std::io::BufRead;
@@ -883,6 +976,7 @@ fn main() -> Result<()> {
             }
             let gold_text = std::fs::read_to_string(&gold).with_context(|| format!("gold {}", gold.display()))?;
             let questions = oracle_server::scoreboard::read_gold(&gold_text)?;
+            let trust = trust.ok_or_else(|| anyhow::anyhow!("--trust names the seats whose pin you trust (comma separated); reading a pin needs it"))?;
             let trusted: Vec<&str> = trust.split(',').map(str::trim).filter(|t| !t.is_empty()).collect();
             let (p, _) = match &pin_db {
                 Some(path) => {
@@ -934,7 +1028,7 @@ fn main() -> Result<()> {
             };
             let setup = oracle_server::scoreboard::Setup { gold: &questions, gold_text: &gold_text, pin: &p, pin_id: &pin, only: &arms, terms_sha: terms_sha.as_deref(), build: env!("ORACLE_BUILD_COMMIT"), sem: sem.as_deref(), snapshot: &snapshot, split: split.as_deref(), reranker: reranker.as_ref().map(|r| r as &dyn oracle_server::scoreboard::Rerank) };
             let mut receipt = oracle_server::scoreboard::run(&store, &setup)?;
-            // The exact artifact: the binary's own sha256 beside its source commit (Emmy).
+            // The exact artifact: the binary's own sha256 beside its source commit (a seat).
             let exe = std::env::current_exe()?;
             receipt["binary"] = serde_json::json!({"sha256": oracle_server::scoreboard::file_sha256(&exe.display().to_string())?, "source_commit": env!("ORACLE_BUILD_COMMIT")});
             let text = serde_json::to_string_pretty(&receipt)?;
@@ -942,6 +1036,63 @@ fn main() -> Result<()> {
                 std::fs::write(&path, &text).with_context(|| format!("write {}", path.display()))?;
             }
             println!("{text}");
+        }
+        Cmd::RecallQuality { set, k, pool, hits, out, guard, approved, rescore } => {
+            use oracle_server::recall_quality as rq;
+            let snap = frozen.expect("read before the store was opened");
+            anyhow::ensure!(snap.verified, "refused: {} does not match its MANIFEST.json ({})", cli.home.display(), snap.mismatched.join(", "));
+            let set_text = std::fs::read_to_string(&set).with_context(|| format!("set {}", set.display()))?;
+            let cases = rq::read_set(&set_text).map_err(|e| anyhow::anyhow!("set {}: {e}", set.display()))?;
+            let sem = oracle_server::semantic::Semantic::from_env().ok_or_else(|| anyhow::anyhow!("refused: meaning search is off ({}); the live server ranks with it", oracle_server::semantic::OFF_REASON.get().cloned().unwrap_or_default()))?;
+            let probes: Vec<String> = cases.iter().flat_map(|c| c.expect.clone()).collect();
+            let (first, of) = rq::embedder_agrees(&store, &sem, &probes).map_err(|e| anyhow::anyhow!("embedder check: {e}"))?;
+            anyhow::ensure!(of > 0 && first == of, "refused: the query embedder is not the one the vectors were built with ({first} of {of} records came back first for their own text); check ORACLE_EMBED_URL and ORACLE_EMBED_MODEL");
+            anyhow::ensure!(rescore.is_none() || oracle_server::store::Rescore::parse(rescore.as_deref()) != oracle_server::store::Rescore::Off, "--rescore is lexical or lexical-nos");
+            let tuning = oracle_server::store::Tuning::parse(approved.as_deref(), None).with_rescore(rescore.as_deref());
+            let asked = rq::ask(&store, Some(&sem), &cases, k as i64, pool as i64, tuning);
+            let build = env!("ORACLE_BUILD_COMMIT");
+            let (server_commit, server_dirty) = (build.trim_end_matches("+dirty"), build.ends_with("+dirty"));
+            let set_name = set.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let set_sha256 = oracle_proto::sha_hex(set_text.as_bytes());
+            let measured_at = format!("{}Z", &oracle_proto::iso_ms(now_ms())[..19]);
+            let mut embedder = snap.embedder.clone();
+            embedder["agrees"] = serde_json::json!([first, of]);
+            // The run-level fields, named as Gauge's receipt names them; the scorer here is this binary's port of rq_score.py.
+            let run = serde_json::json!({
+                "snapshot_id": snap.snapshot_id, "manifest_sha256": snap.manifest_sha256,
+                "snapshot_bytes": snap.snapshot_bytes, "verified": snap.verified, "server_commit": server_commit, "server_dirty": server_dirty,
+                "scorer_commit": server_commit, "scorer_dirty": server_dirty, "set": set_name, "set_sha256": set_sha256, "k": k, "pool": pool,
+                "cut_at": snap.cut_at, "measured_at": measured_at, "records": snap.records, "vectors": snap.vectors, "embedder": embedder,
+            });
+            let mut text = format!("{run}\n");
+            for a in &asked {
+                text.push_str(&serde_json::to_string(a)?);
+                text.push('\n');
+            }
+            rq::write_atomic(&hits, &text).with_context(|| format!("hits {}", hits.display()))?;
+            // A failed case makes this not a measurement: nothing is scored and nothing reaches --out, the file `/health` reads.
+            let (mut scored, mut agg) = rq::measure(&asked, &cases, &set_name, k).map_err(|e| anyhow::anyhow!("refused: {e}; see ok/error in {}", hits.display()))?;
+            agg.commit = Some(build.to_owned());
+            agg.server_commit = Some(server_commit.to_owned());
+            agg.snapshot_id = Some(snap.snapshot_id.clone());
+            agg.measured_at = Some(measured_at.clone());
+            let mut aggv = serde_json::to_value(&agg)?;
+            for key in ["manifest_sha256", "snapshot_bytes", "server_dirty", "scorer_commit", "scorer_dirty", "set_sha256", "pool", "cut_at"] {
+                aggv[key] = run[key].clone();
+            }
+            scored.push_str(&serde_json::json!({"_agg": aggv}).to_string());
+            scored.push('\n');
+            if let Some(path) = &out {
+                rq::write_atomic(path, &scored).with_context(|| format!("out {}", path.display()))?;
+            }
+            println!("{}", serde_json::json!({"_agg": aggv}));
+            println!("{}", rq::line(&agg));
+            if let Some(path) = guard {
+                let base = std::fs::read_to_string(&path).with_context(|| format!("guard {}", path.display()))?;
+                let worse = rq::guard(&base, &scored);
+                anyhow::ensure!(worse.is_empty(), "worse than the baseline {}:\n{}", path.display(), worse.join("\n"));
+                println!("guard: nothing worse than {}", path.display());
+            }
         }
         Cmd::Stats => println!(
             "{}",

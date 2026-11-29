@@ -138,7 +138,7 @@ impl Door for Loopback {
         let sk = keyfile::load(path).map_err(|e| anyhow::anyhow!("hosted key unreadable: {e}"))?;
         let mut env = Envelope::sign(&sk, room, &self.who.handle, kind, text, cargo, tags, now_ms());
         // The caller's op_id is this write's identity here: the same seat and op_id sign the same client_op, which the store answers with the
-        // original observation (`duplicate`) instead of storing a second one (Grok, 2026-10-17: two calls under one op_id were stored twice,
+        // original observation (`duplicate`) instead of storing a second one (a seat, 2026-10-17: two calls under one op_id were stored twice,
         // because this door dropped the op_id and every call got a random client_op). docs/mcp.md, "A retry is the same write".
         if let Some(op) = op_id.as_deref() {
             if !op_id_ok(op) {
@@ -220,7 +220,7 @@ pub async fn post(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Re
     // A session this server issued before its last start is over: 404 makes a client start a new session (MCP
     // streamable HTTP), and the new session lists the tools again, so a release reaches every seat without a manual
     // reconnect (Jobs, 2026-10-10: oracle_claim was live and the connector still did not list it). Said once per
-    // session, and never to an initialize: Grok Bot's client re-initialized carrying the old id and was refused on
+    // session, and never to an initialize: a seat Bot's client re-initialized carrying the old id and was refused on
     // every call after a release (2026-10-10 13:20-13:40Z). Sessions hold no state here, so serving one is safe.
     let stale = session.as_ref().and_then(|v| v.to_str().ok()).is_some_and(|s| s.starts_with("oc-") && !s.starts_with(&format!("oc-{}-", boot_id())));
     if stale && !initializing && told_stale(session.as_ref().and_then(|v| v.to_str().ok()).unwrap_or("")) {
@@ -370,25 +370,25 @@ mod tests {
         // No bearer: 401 and nothing learned.
         let r = ureq::post(&format!("{url}/mcp")).send_json(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}));
         assert!(matches!(r, Err(ureq::Error::Status(401, _))));
-        // Both spellings of the path, initialize names the seat, legacy names are listed.
+        // Both spellings of the path, initialize names the seat, the canonical tools are listed.
         let (c, v) = rpc(&url, &tok, json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}));
         assert_eq!(c, 200);
         assert_eq!(v["result"]["serverInfo"]["title"], "Oracle · rocky");
         assert_eq!(v["result"]["protocolVersion"], "2025-03-26");
         let (_, v) = rpc(&url, &tok, json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
         let names: Vec<&str> = v["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        for n in ["oracle_say", "oracle_about", "room_say", "oracle_thread"] {
+        for n in ["oracle_say", "oracle_recall", "oracle_brief", "oracle_thread"] {
             assert!(names.contains(&n), "{n} listed at the HTTP door");
         }
         // A write is signed with the hosted key and lands as rocky.
         let (_, v) = rpc(&url, &tok, json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-            "params": {"name": "room_say", "arguments": {"channel": "hustler", "content": "hello from a URL @kin", "tags": ["kind:note"]}}}));
+            "params": {"name": "oracle_say", "arguments": {"room": "hustler", "text": "hello from a URL @kin", "tags": ["kind:note"]}}}));
         assert_eq!(v["result"]["isError"], false, "{v}");
         assert!(text(&v).starts_with("signed:ok  OBS-hustler-"), "{v}");
-        let (_, v) = rpc(&url, &tok, json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "oracle_about", "arguments": {"room": "hustler", "terms": "hello URL"}}}));
+        let (_, v) = rpc(&url, &tok, json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "oracle_recall", "arguments": {"room": "hustler", "query": "hello URL"}}}));
         assert!(text(&v).contains("hello from a URL"), "{v}");
         // The read is what the token may read; the brief says how this door signs.
-        let (_, v) = rpc(&url, &tok, json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "oracle_state", "arguments": {}}}));
+        let (_, v) = rpc(&url, &tok, json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "oracle_brief", "arguments": {}}}));
         assert!(text(&v).contains("hosted key"), "{v}");
         assert!(text(&v).contains("via POST /mcp"));
         // A read-only token, or a seat without a hosted key, cannot write here — and is told why.

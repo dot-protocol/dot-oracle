@@ -1,4 +1,4 @@
-//! Type addresses (Blaze, 31 Oct 2026, plan.oracle.search T7): a record's name is `domain.form.topic`, a signed tag
+//! Type addresses (the owner, 31 Oct 2026, plan.oracle.search T7): a record's name is `domain.form.topic`, a signed tag
 //! `type:<addr>` judged by the seat that writes it, and routed by prefix: `oracle.decision` reaches every
 //! `oracle.decision.*`. It is reassignable with history: a later record tagged `retype:<id>` and `type:<new>` by the
 //! record's own author renames it; every retype stays in the ledger and is shown, newest last.

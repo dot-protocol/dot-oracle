@@ -13,7 +13,7 @@ const oracle = new Oracle({
   seed: process.env.ORACLE_SEED,   // the seat's Ed25519 seed; only needed to write
 });
 
-const { id } = await oracle.say('planning', 'We ship on Friday.', { intent: 'decision', to: '@blaze' });
+const { id } = await oracle.say('planning', 'We ship on Friday.', { intent: 'decision', to: '@owner' });
 await oracle.say('planning', 'Friday holds.', { replyTo: id });
 await oracle.remember('Release from dev, never from a branch.', { kind: 'lesson' });
 

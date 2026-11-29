@@ -1,4 +1,4 @@
-//! Public seats and limits (plan.oracle.public-oracle S1 + S2; Blaze, 29 Oct 2026: anyone can use Oracle to do in public
+//! Public seats and limits (plan.oracle.public-oracle S1 + S2; the owner, 29 Oct 2026: anyone can use Oracle to do in public
 //! rooms what we do in our private ones, at scale).
 //!
 //! A public seat is an identity anyone mints for themselves with a key they hold: they ask for a challenge, sign it, and
@@ -6,7 +6,7 @@
 //! (the root of trust) is never touched, and the store confines it, whatever route it writes through, to the rooms in
 //! ORACLE_PUBLIC_WRITE_ROOMS. That list is empty by default, and then registration answers 404: this ships dark, and
 //! which rooms take strangers' writes is the owner's decision, never a default. A public seat never reaches a private
-//! room or a private scope (Emmy, 29 Oct).
+//! room or a private scope (a seat, 29 Oct).
 //!
 //! Limits are counted in the store (table rate_events), so they hold across restarts and across processes: writes per
 //! public seat (spacing, per day, bytes per day), public-seat writes per room per hour, registrations per address per
@@ -109,6 +109,12 @@ pub fn is_public_handle(handle: &str) -> bool {
 /// The bytes a registrant signs: the challenge, bound to its key and to this protocol.
 pub fn challenge_message(nonce: &str, pubkey_hex: &str) -> Vec<u8> {
     oracle_proto::register_challenge_message(nonce, pubkey_hex)
+}
+
+/// The bytes a registry seat's key signs to get a token (`POST /seat/token`): its own prefix, so a public-register signature over
+/// the same nonce can never be replayed here, and bound to the handle and the key.
+pub fn seat_token_message(nonce: &str, handle: &str, pubkey_hex: &str) -> Vec<u8> {
+    format!("oracle-seat-token/1\n{nonce}\n{handle}\n{pubkey_hex}").into_bytes()
 }
 
 /// A display name: 1 to 60 printable characters, spaces collapsed; no control characters, no '@' (it is not an address).

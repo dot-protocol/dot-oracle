@@ -1,6 +1,12 @@
 #![forbid(unsafe_code)]
 
 //! Oracle server library: the store (all data rules) and the HTTP layer over it.
+//!
+//! Owns: the signed log in SQLite (`store`), every read and write rule, the HTTP API (`http`), MCP over HTTP (`mcp`),
+//! and the `oracle` binary's admin commands (src/main.rs). Never: implements signing or verification bytes itself;
+//! those are oracle-proto's, so the server and every client agree on what was signed. Never: stores a derived view as
+//! truth; asks, threads, standing and folds are computed from the log on read or kept as rebuildable indexes.
+//! Doc: ARCHITECTURE.md (the map), docs/DESIGN.md (the contract).
 pub mod alias;
 pub mod answerable;
 pub mod extract;
@@ -38,11 +44,15 @@ pub mod scoreboard;
 pub mod seatrooms;
 pub mod rooms;
 pub mod secrets;
+pub mod standing;
+pub mod recall_quality;
+pub mod pii;
 pub mod semantic;
 pub mod store;
+pub mod site;
 pub mod sync;
-pub mod tasks;
 pub mod terms;
 pub mod typeaddr;
 pub mod room_page;
+pub mod withdraw;
 pub mod world;

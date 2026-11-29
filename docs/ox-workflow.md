@@ -18,20 +18,20 @@ this binary was built; read the live procedures before deployment or other opera
 4. Execute and verify: change the source, run the relevant tests and a negative
    control, and record exact revisions and artifacts. Distinguish built, committed,
    deployed and user-visible acceptance. Follow the human's approval boundaries.
-5. Communicate through the Bridge, every seat, every model (Claude, Codex, any other): Blaze does not
-   read terminals. He reads the Bridge, in DOT Terminal and as the Bridge/Inbox in the AXXIS web app
-   (/os); both show only what `ox tell` addressed to him. So every answer, result or question for him
+5. Communicate through the Bridge, every seat, every model (Claude, Codex, any other): the owner does
+   not read terminals. The owner reads the Bridge, the reader their client shows for what `ox tell`
+   addressed to them. So every answer, result or question for the owner
    is `ox tell "<head>"` (at most 40 words; detail in the room or `--detail <page.json>`), never only
    terminal text (docs/BRIDGE-CONTRACT.md).
-   - Answering something he said: `--reply <OBS-id of his message> --room <its room>`; a new topic
+   - Answering something the owner said: `--reply <OBS-id of their message> --room <its room>`; a new topic
      goes top-level in your own room.
-   - A decision only he can make: `--ask decide` with 2 to 6 `--option` written in his words,
+   - A decision only the owner can make: `--ask decide` with 2 to 6 `--option` written in their words,
      `--recommend <n>` and `--why` (your pick and one plain reason), `--by <deadline>`, and the gap:
      `--affects "<who>: <how>"`, `--absent "<who>: <why>"` (or `none`), `--owed "<what you deliver>"`.
-     One question per message; while a decide waits, it stays your last message to him.
+     One question per message; while a decide waits, it stays your last message to them.
    - `ox tell --help` prints the installed contract; a malformed tell is refused, not sent.
    Options are structured, not a numbered paragraph posing as interactive controls.
-6. Check receipts: only `signed:ok <id>` means stored in Oracle; it does not prove Blaze saw or heard it. When it
+6. Check receipts: only `signed:ok <id>` means stored in Oracle; it does not prove the owner saw or heard it. When it
    matters, check separately that it shows on the Bridge. Exit 3 / QUEUED means
    durable locally; run `ox flush`. Retry an uncertain write with the same `--op-id`.
    Never expose private keys or bearer tokens in logs, chat or documentation.

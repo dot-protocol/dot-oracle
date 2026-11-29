@@ -1,5 +1,5 @@
 //! Plan heads (docs/PLANS.md): a State head whose data is a `plan/1` page. The pure parts live here, in oracle-proto, so
-//! ox and oracle-mcp share them (Emmy, 5 Nov 2026: an MCP seat could not write a plan) and they are tested
+//! ox and oracle-mcp share them (a seat, 5 Nov 2026: an MCP seat could not write a plan) and they are tested
 //! without a server: the subject, validation, the state a plan implies, one step moved, the note, the text.
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
@@ -16,7 +16,7 @@ pub fn subject(room: &str, name: &str) -> Result<String> {
     Ok(format!("plan.{room}.{name}"))
 }
 
-/// A plan/1 page (docs/rooms/STRUCTURED-MESSAGES.md in AXXIS): problems and steps with unique ids and titles, every
+/// A plan/1 page (docs/rooms/STRUCTURED-MESSAGES.md in the web client): problems and steps with unique ids and titles, every
 /// `fixes` naming a problem, every status one of the four.
 pub fn validate(v: &Value) -> Result<()> {
     if v["schema"] != "plan/1" { bail!("the page's schema is {}, not plan/1", v["schema"]); }

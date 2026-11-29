@@ -102,7 +102,7 @@ fn replaced(started: &Started) -> bool {
 const REPLAY: &str = "OX_MCP_REPLAY";
 
 /// Become the new `ox`: exec the program now at `exe` with this process's own arguments, on the same stdin and stdout
-/// (Blaze, 2026-10-03: installing ox must not leave every seat's MCP refusing until a person runs /mcp). The tools
+/// (the owner, 2026-10-03: installing ox must not leave every seat's MCP refusing until a person runs /mcp). The tools
 /// keep no session state between calls, so the successor serves the same client from the next line on. Returns only
 /// if the exec failed; the caller then refuses the call as before.
 #[cfg(unix)]
@@ -113,7 +113,7 @@ fn become_new(exe: &std::path::Path, replay: &str) -> std::io::Error {
 
 /// Why this MCP server must not answer tools any more, if it must not: the program on disk was updated after it
 /// started, or the machine's Oracle service speaks another protocol. An MCP client keeps a server process for
-/// the whole session, so without this an agent runs old code for days (three on Blaze's Mac ran from 26 Sep to
+/// the whole session, so without this an agent runs old code for days (three on the owner's Mac ran from 26 Sep to
 /// 1 Oct) while the CLI beside it is new.
 fn stale(ox: &Ox, started: &Started) -> Option<String> {
     if replaced(started) {
@@ -128,16 +128,6 @@ fn stale(ox: &Ox, started: &Started) -> Option<String> {
         _ => {}
     }
     None
-}
-
-/// One doorbell look (`ox doorbell-tick`): the seat's open asks and the rooms' news, for the session in this environment.
-pub fn doorbell_tick(ox: &Ox) {
-    if let Some(bell) = crate::doorbell::Doorbell::from_env(&ox.home) {
-        // The server's own derived list of open asks waiting on this seat: not a page of raw messages.
-        if let Ok(open) = ox.get("/asks?state=open") {
-            let _ = bell.tick(&open, &|p: &str| ox.get(p).ok(), crate::now_ms());
-        }
-    }
 }
 
 /// The notification that makes an MCP client list the tools again.
@@ -156,33 +146,6 @@ fn announce_list_changes(msg: &Value, mut reply: Value) -> Value {
 pub fn serve(ox: &Ox) -> Result<()> {
     let (stdin, mut stdout) = (std::io::stdin(), std::io::stdout());
     let started = Started::now();
-    // The doorbell for the Claude Code session that started this process, if one did (shadow: it logs, never sends).
-    // Each look is a fresh `ox doorbell-tick` process run from this executable's path, so installing a new ox changes
-    // the doorbell on its next look; this long-lived process never needs a restart for it (Blaze, 2026-10-01: "how
-    // many more times will I have to do this?").
-    if crate::doorbell::Doorbell::from_env(&ox.home).is_some() {
-        if let Ok(exe) = std::env::current_exe() {
-            // The look runs as this seat: a server started as `ox --home <seat> mcp` (every seat on core) passes its
-            // home on, or the child would read ~/.oracle and fail silently (found on core, 2026-10-03).
-            let home = ox.home.clone();
-            std::thread::spawn(move || loop {
-                let child = std::process::Command::new(&exe).arg("--home").arg(&home).arg("doorbell-tick").env_remove(REPLAY)
-                    .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
-                if let Ok(mut c) = child {
-                    // A look that hangs is killed rather than piling up behind the next one.
-                    let t = std::time::Instant::now();
-                    while matches!(c.try_wait(), Ok(None)) && t.elapsed() < std::time::Duration::from_secs(60) {
-                        std::thread::sleep(std::time::Duration::from_millis(200));
-                    }
-                    if matches!(c.try_wait(), Ok(None)) {
-                        let _ = c.kill();
-                        let _ = c.wait();
-                    }
-                }
-                std::thread::sleep(std::time::Duration::from_secs(15));
-            });
-        }
-    }
     // Lines a predecessor read but did not answer (see `become_new`), first.
     let mut queued: std::collections::VecDeque<String> =
         std::env::var(REPLAY).unwrap_or_default().lines().map(String::from).collect();

@@ -1,6 +1,6 @@
 //! `GET /answerable?q=&room=` (schema answerable/1): whether Oracle can answer a question, said before anyone recalls and reads
 //! the hits. NVIDIA Auto Ontology's `check_answerable` (mcp/auto_ontology_mcp/tools.py) grades how well its semantic layer covers
-//! a question as "a cheap pre-flight"; Blaze, 3 Nov 2026: "add check_answerable and partial state to oracle". Ours asks no model.
+//! a question as "a cheap pre-flight"; the owner, 3 Nov 2026: "add check_answerable and partial state to oracle". Ours asks no model.
 //! Each content word is counted in the record; the records that hold all of them are checked against what the owner approved;
 //! the graph says which concepts the question names and how much of each he has approved ([`crate::cortex::certification`]).
 //!

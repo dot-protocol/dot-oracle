@@ -56,6 +56,7 @@ const LIVE: &[&str] = &["live-state"];
 
 #[test]
 fn a_live_state_write_replaces_the_previous_revision_of_the_same_word() {
+    our_site();
     let s = oracle();
     let a = head(&s, "ops", "cron", "job:census", "running", "cron", "census reading alpha", LIVE);
     let b = head(&s, "ops", "cron", "job:census", "running", "cron", "census reading bravo", LIVE);
@@ -75,6 +76,7 @@ fn a_live_state_write_replaces_the_previous_revision_of_the_same_word() {
 
 #[test]
 fn a_change_of_state_word_stays_as_history() {
+    our_site();
     let s = oracle();
     let r1 = head(&s, "ops", "cron", "job:x", "running", "cron", "one", LIVE);
     let r2 = head(&s, "ops", "cron", "job:x", "running", "cron", "two", LIVE);
@@ -89,6 +91,7 @@ fn a_change_of_state_word_stays_as_history() {
 
 #[test]
 fn what_is_not_live_is_never_replaced_and_a_machine_owner_is_live_without_the_tag() {
+    our_site();
     let s = oracle();
     // a person's or a seat's state, no tag, not a machine: every revision stays
     let a = head(&s, "ops", "kepler", "task:build", "running", "kepler", "a", &[]);
@@ -106,6 +109,7 @@ fn what_is_not_live_is_never_replaced_and_a_machine_owner_is_live_without_the_ta
 
 #[test]
 fn a_revision_something_points_at_is_kept_and_other_rooms_are_untouched() {
+    our_site();
     let s = oracle();
     let a = head(&s, "ops", "cron", "job:y", "running", "cron", "watched", LIVE);
     put(&s, "ops", "kepler", Kind::Say, "I am looking at this one", None, &[&format!("re:{a}")]);
@@ -123,6 +127,7 @@ fn a_revision_something_points_at_is_kept_and_other_rooms_are_untouched() {
 
 #[test]
 fn compaction_gives_old_rows_the_shape_the_rule_would_have_left_and_the_index_stays_equal() {
+    our_site();
     let s = oracle();
     // rows as they were before the rule: not replaced at write time (no tag, owner not a machine), then tagged as the old mirror wrote them
     let words = ["running", "running", "running", "blocked", "running"];
@@ -160,6 +165,7 @@ fn compaction_gives_old_rows_the_shape_the_rule_would_have_left_and_the_index_st
 
 #[test]
 fn the_mirror_path_replaces_too() {
+    our_site();
     use oracle_server::store::LegacyRow;
     let s = oracle();
     let row = |id: &str, ms: i64, state: &str, text: &str| LegacyRow {
@@ -181,6 +187,7 @@ fn the_mirror_path_replaces_too() {
 
 #[test]
 fn replacing_a_live_state_keeps_search_valid_so_a_restart_does_not_rebuild_it() {
+    our_site();
     let s = oracle();
     let meta = |k: &str| count(&s, &format!("SELECT CAST(v AS INTEGER) FROM store_meta WHERE k='{k}'"));
     head(&s, "ops", "cron", "job:census", "running", "cron", "census reading alpha", LIVE);
@@ -194,4 +201,14 @@ fn replacing_a_live_state_keeps_search_valid_so_a_restart_does_not_rebuild_it() 
     })
     .unwrap();
     assert!(meta("fts_cargo_verified_generation") < meta("fts_cargo_source_generation"));
+}
+
+/// This home's site setting, as our own estate has it: the two machine seats and the world's queue room (site.rs; v0.1.1
+/// moved them out of code, and a fresh home names none).
+fn our_site() {
+    oracle_server::site::set(oracle_server::site::Site {
+        machine_seats: vec!["estate".into(), "hustler-book".into()],
+        queue_room: Some("rocky".into()),
+        ..Default::default()
+    });
 }

@@ -227,6 +227,22 @@ fn when_the_embedder_is_down_search_falls_back_to_words_and_says_why() {
     assert!(engine.contains("connection refused"));
 }
 
+#[test]
+fn configured_but_empty_meaning_index_is_explicitly_degraded() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _) = oracle(dir.path());
+    let hit = say(&s, "astra", "rocky", 2, "the doorbell rings twice", 0);
+    let sem = Semantic::open(dir.path().join("empty-vec.db").to_str().unwrap(), Box::new(Synonyms)).unwrap();
+    let page = search_with(&s, &rank("doorbell"), Some(&sem)).unwrap();
+    assert_eq!(ids(&page), vec![hit.clone()]);
+    assert!(page["engine"].as_str().unwrap().contains("meaning search unavailable: no indexed windows"), "{}", page["engine"]);
+    let (hits, engine) = s.search_with("doorbell", None, None, 10, Some(&sem)).unwrap();
+    assert_eq!(hits[0].obs.id, hit);
+    assert!(engine.contains("meaning search unavailable: no indexed windows"), "{engine}");
+    let (_, keyword) = s.search_with("doorbell", None, None, 10, None).unwrap();
+    assert!(!keyword.contains("no indexed windows"), "{keyword}");
+}
+
 /// Every page of one ranked query is a slice of one order (Emmy's review of #59: ranking must survive pagination).
 fn pages(s: &Store, text: &str, sem: Option<&Semantic>, size: i64) -> Vec<String> {
     let mut out = vec![];

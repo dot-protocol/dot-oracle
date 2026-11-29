@@ -1,7 +1,7 @@
 #!/bin/sh
 # The README's install and first minute on a clean macOS or Linux machine, as written there. Exit 0 only if every step
 # passes: the installer, a new Oracle, a seat, ox doctor, and one signed memory read back. The release workflow runs it
-# on a fresh machine per platform before anything is published (Blaze, 1 Nov 2026: "failing is failing").
+# on a fresh machine per platform before anything is published (the owner, 1 Nov 2026: "failing is failing").
 set -eu
 here="$(cd "$(dirname "$0")" && pwd)"
 sh "$here/install.sh"

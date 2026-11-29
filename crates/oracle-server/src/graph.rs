@@ -1,4 +1,4 @@
-//! The graph of Oracle (Blaze 2026-10-18: "add a graph beside Tools … like Obsidian, with separate filters to view just
+//! The graph of Oracle (the owner 2026-10-18: "add a graph beside Tools … like Obsidian, with separate filters to view just
 //! the cortex or the full oracle core"; docs/GRAPH.md). Read-only, computed on each read from what is stored.
 //!
 //! - `core`: rooms and seats. A seat is joined to a room by the messages it wrote there (at least `min`); two rooms are
@@ -60,7 +60,7 @@ pub fn core(s: &Store, min: i64) -> Result<Value> {
 }
 
 /// The cortex's nodes and the claims, joined by the marks that link them and by their own links and edges.
-/// `approved_only`: only marks Blaze approved count and join (the default read); otherwise drafts (no verdict) count too.
+/// `approved_only`: only marks the owner approved count and join (the default read); otherwise drafts (no verdict) count too.
 /// Rejected marks never count or join; every node reports approved, drafts and rejected (docs/GRAPH-MODEL.md §4).
 pub fn cortex(s: &Store, approved_only: bool) -> Result<Value> {
     let cx = crate::cortex::fold(&s.tagged_any_live(&crate::cortex::TAGS)?);
@@ -70,7 +70,7 @@ pub fn cortex(s: &Store, approved_only: bool) -> Result<Value> {
     let rank = |m: &crate::cortex::Mark| match m.verdict.as_ref().map(|v| v.verdict.as_str()) { Some("approve") => 2, Some("reject") => 0, _ => 1 };
     let counts = |m: &crate::cortex::Mark| rank(m) == 2 || (!approved_only && rank(m) == 1);
     let mut tally: BTreeMap<String, [i64; 3]> = BTreeMap::new(); // nid -> [approved, drafts, rejected]
-    // Who drafted the marks that hold a node (a seat, or blaze): the Brain cases segment by maker (Blaze, 18 Oct).
+    // Who drafted the marks that hold a node (a seat, or owner): the Brain cases segment by maker (the owner, 18 Oct).
     let mut drafted: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for m in cx.marks.iter().filter(|m| m.superseded_by.is_none()) {
         for l in m.links.iter().filter(|l| known.contains(&l.to)) {
@@ -81,7 +81,7 @@ pub fn cortex(s: &Store, approved_only: bool) -> Result<Value> {
             match rank(m) { 2 => t[0] += 1, 1 => t[1] += 1, _ => t[2] += 1 }
         }
     }
-    // Since 25 Oct Brain cases publishes each approved mark as a node carrying Blaze's verdict, joined by cortex:link
+    // Since 25 Oct Brain cases publishes each approved mark as a node carrying the owner's verdict, joined by cortex:link
     // records, not by marks: such a node is held by its verdict, and a node an approved one links to (the concept or
     // entity it is about) is held by that link. A rejected node never is.
     fn verdict(n: &crate::cortex::Node) -> Option<&str> {
@@ -93,7 +93,7 @@ pub fn cortex(s: &Store, approved_only: bool) -> Result<Value> {
         let linked = n.out.iter().map(|l| l.to.as_str()).chain(n.inbound.iter().map(|l| l.from.as_str())).filter(|x| approved.contains(x)).count() as i64;
         let own = i64::from(approved.contains(n.nid.as_str()));
         let size = if verdict(n) == Some("reject") { 0 } else if approved_only { t[0] + own + linked } else { t[0] + t[1] + own + linked };
-        // origin: a Brain-cases node (from Blaze's own prompts, #brain) or a claim (minted in a research room); never mixed by default in the view.
+        // origin: a Brain-cases node (from the owner's own prompts, #brain) or a claim (minted in a research room); never mixed by default in the view.
         nodes.push(json!({"id": format!("node:{}", n.nid), "kind": n.kind, "label": n.title, "size": size.max(1), "room": n.room, "origin": "brain",
             "by": drafted.get(&n.nid).map(|s| s.iter().cloned().collect::<Vec<_>>()).or_else(|| n.drafted_by.clone().map(|d| vec![d])).unwrap_or_default(),
             "approved": t[0], "drafts": t[1], "rejected": t[2], "held": size > 0, "form": n.form,
@@ -146,7 +146,7 @@ pub fn cortex(s: &Store, approved_only: bool) -> Result<Value> {
     Ok(v)
 }
 
-/// The SEO view (Blaze, 18 Oct: "the rank of the words as a graph: click a word, see the rooms it was said in and
+/// The SEO view (the owner, 18 Oct: "the rank of the words as a graph: click a word, see the rooms it was said in and
 /// how many times; a room links to the other words ranking in it"): the ranked words from the terms file
 /// (docs/TERMS.md, `rooms` per word) and the rooms, joined by `said` edges weighted by the count there. `top` words.
 pub fn seo(terms: &Value, top: usize) -> Value {
@@ -155,7 +155,7 @@ pub fn seo(terms: &Value, top: usize) -> Value {
     let mut rooms: BTreeMap<String, i64> = BTreeMap::new();
     for t in terms["terms"].as_array().into_iter().flatten().take(top) {
         let Some(word) = t["term"].as_str() else { continue };
-        // A word's size is how often the Time Machine's chats say it (Blaze, 18 Oct: "node sizes dependent on how many
+        // A word's size is how often the Time Machine's chats say it (the owner, 18 Oct: "node sizes dependent on how many
         // times each word is in Time Machine"); the Oracle rooms' count rides beside it.
         let chats = t["chats_count"].as_i64().unwrap_or(0);
         let oracle = t["oracle_count"].as_i64().unwrap_or(0);

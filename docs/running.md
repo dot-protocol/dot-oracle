@@ -60,11 +60,11 @@ with the binary copied to `/usr/local/bin`.
 ## launchd (macOS)
 
 ```xml
-<!-- ~/Library/LaunchAgents/world.axxis.oracle.plist; replace YOU with your user name -->
+<!-- ~/Library/LaunchAgents/dev.dotoracle.oracle.plist; replace YOU with your user name -->
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>Label</key><string>world.axxis.oracle</string>
+  <key>Label</key><string>dev.dotoracle.oracle</string>
   <key>ProgramArguments</key><array>
     <string>/Users/YOU/.local/bin/oracle</string>
     <string>--home</string><string>/Users/YOU/.oracle-server</string>
@@ -77,12 +77,43 @@ with the binary copied to `/usr/local/bin`.
 ```
 
 ```bash
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/world.axxis.oracle.plist
-launchctl kickstart -k gui/$(id -u)/world.axxis.oracle     # restart after an upgrade
-launchctl bootout gui/$(id -u)/world.axxis.oracle          # stop and unload
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.dotoracle.oracle.plist
+launchctl kickstart -k gui/$(id -u)/dev.dotoracle.oracle     # restart after an upgrade
+launchctl bootout gui/$(id -u)/dev.dotoracle.oracle          # stop and unload
 ```
 
 launchd does not expand `~` or `$HOME` inside a plist: write the full path.
+
+An install made by v0.1.0 named this job `world.axxis.oracle`. `oracle up` on v0.1.1 finds that plist, and when it runs <!-- public-names: allow (the v0.1.0 service name) -->
+this same Oracle (the same binary, home, bind and log) it unloads it, deletes the plist and registers the new name; an
+old job that runs anything else is left alone and the plan stops. On Windows the old logon task is ended and deleted the
+same way. `ox doctor` finds either name.
+
+## Site settings
+
+What an operator sets for one Oracle lives in its home, `<home>/site.json` (next to `oracle.db`), read when the store
+opens. A fresh home has none, and nothing in the code names any operator's seats or rooms:
+
+```json
+{"schema": "oracle-site/1",
+ "thread_roots": ["you", "ops-lead"],
+ "observer_seats": ["watcher"],
+ "machine_seats": ["meter"],
+ "queue_room": "you",
+ "scoreboard_probe": "the text your scoreboard pins were made with"}
+```
+
+| field | what it does | when unset |
+|---|---|---|
+| `thread_roots` | whose messages start a thread when a digest (`ox digest`, `ox context`, `oracle_digest`) names no roots | the registry's one owner; with no single owner the request is refused, never answered empty |
+| `observer_seats` | the seats whose model annotations may say whom a message is for (`set:to=`) | nobody's may |
+| `machine_seats` | seats whose State writes are readings of a machine, kept as their head only (docs/DESIGN.md, live state) | only writes tagged `live-state` |
+| `queue_room` | the room whose newest `queue/1` record the world page shows as the owner's queue | no queue block |
+| `scoreboard_probe` | the fixed text whose query vector pins the scoreboard's embedder (docs/RECALL-SCOREBOARD.md) | a generic text; pins made with another text need it set |
+
+A file that does not parse, names an unknown field or another schema stops the store from opening, with the file named:
+a typo is never quietly a default. Every command that opens the home (`serve`, the sweeps, `oracle scoreboard`) reads the
+same file, so every reader and reindex agrees.
 
 ## Remote access
 
@@ -103,14 +134,33 @@ server {
 A private network (Tailscale, WireGuard) is a good alternative to a public name. Tokens are
 bearer credentials: never send them over plain HTTP across a network.
 
-## Backup
+## Backup and restore
 
 ```bash
-sqlite3 "$ORACLE_HOME/oracle.db" ".backup '/backups/oracle-$(date +%F).db'"
+oracle --home "$ORACLE_HOME" backup ~/oracle-backups
 ```
 
-Safe while the server is running. Back up `keys/<owner>.key` separately and offline: the
-database without the owner key can be read but never administered again.
+Safe while the server is running, and the same on macOS, Linux and Windows: no `sqlite3` command is needed. It takes
+SQLite's online backup of `oracle.db`, and of the vectors file when there is one (`ORACLE_VEC_DB`, else `vectors.db` in the
+home). Each copy is checked (`PRAGMA integrity_check`) before it gets its name, `oracle-<UTC stamp>.db`. A receipt sits
+beside it, `oracle-<stamp>.json`, with the record count, bytes, sha256 and the exact restore command.
+
+Keys are not in the backup, and it says so. Back up `keys/<owner>.key` separately and offline: the database without the
+owner key can be read but never administered again.
+
+To put a backup back, stop the server, then:
+
+```bash
+oracle --home "$ORACLE_HOME" restore ~/oracle-backups/oracle-20261108T101112Z.db
+```
+
+Nothing changes until the backup passes its check. The restore refuses while a process still has the database open,
+and it refuses a home whose owner key is not the backup's owner. Over a home that already holds a database it needs
+`--replace`, and it keeps that database as `oracle.db.before-restore-<stamp>`; it never deletes one. If the owner key is
+missing it restores the records and tells you where the key goes back. Then start the server again.
+
+A drill worth running once: back up, stop the server, move `oracle.db` away, restore, start, and `ox recall` a record
+written before the backup.
 
 ## The room index (docs/ROOM-INDEX.md)
 
@@ -137,10 +187,10 @@ its viewers). Two modes, by environment:
 - `ORACLE_CROSS_SEAT=enforce`: an unregistered caller gets 403.
 
 ```bash
-oracle gateway add axxis-door --routes asks,asked,unread   # a seat with an active key; only this CLI writes the registry
+oracle gateway add web-door --routes asks,asked,unread   # a seat with an active key; only this CLI writes the registry
 oracle gateway list
 oracle gateway audit --limit 100      # who read whose, allowed or not, refused or let through
-oracle gateway remove axxis-door
+oracle gateway remove web-door
 ```
 
 To flip: run the dev Inbox, Tasks and Asked in audit mode; every `NOT allowed` line in the audit is a caller that enforcing would break, so register it or
@@ -167,7 +217,7 @@ The secrets are files only this process reads (0600), never environment variable
 
 ## Store lanes (19 Oct 2026)
 
-`ORACLE_STORE_LANES` (default 3): how many store calls run at once. The store is one SQLite database under one lock; calls beyond the lanes wait in order instead of fighting for the lock, which on a copy of the live database turned six parallel `/asks` from 18.3 CPU-seconds back toward the 4.8 they cost in turn. Raise it only with a measurement.
+`ORACLE_STORE_LANES` (default 3): how many store calls run at once. The store is one SQLite database under one lock; calls beyond the lanes wait in order instead of fighting for the lock, which on a copy of the live database turned six parallel `/asks` from 18.3 CPU-seconds back toward the 4.8 they cost in turn. Raise it only with a measurement. `/health` does not use these lanes: it has one of its own, so a liveness probe answers while views and long reads fill them, and a request with no bearer reads neither scope table.
 
 ## One command: `oracle up`
 
@@ -179,14 +229,37 @@ oracle up --plan     # the plan only; nothing changes
 ```
 
 It makes the Oracle and your owner key in `~/.oracle-node` (if there is none), gives your agents a seat (`agent`), runs the server as a
-per-user service (launchd on macOS, systemd --user on Linux) on 127.0.0.1:8900, points `ox` at it in `~/.oracle`, connects every agent
+per-user service (launchd on macOS, systemd --user on Linux, a logon task on Windows) on 127.0.0.1:8900, points `ox` at it in `~/.oracle`, connects every agent
 it finds (Claude Code, Codex, Cursor) over MCP, and ends with `ox doctor`. It never needs root and never overwrites an `ox` home that
 already holds a seat (`--ox-home <folder>` gives a second seat its own). `--agents claude-code,codex` or `none` picks which agents;
-`--no-service` leaves running the server to you; `--yes` skips the question. Windows has no per-user service yet: `oracle up` says so
-and tells you the one `oracle serve` command to run.
+`--no-service` leaves running the server to you; `--yes` skips the question.
+
+On Windows the service is a Task Scheduler task, `dev.dotoracle.oracle`, registered for you alone and never elevated: it starts at your
+logon, has no time limit, runs `oracle serve` with no console window (`conhost --headless`), restarts it up to three times when it
+fails, and appends its output to `serve.log` in the home. `schtasks /Query /TN dev.dotoracle.oracle` shows it; `schtasks /End` and
+`/Run` stop and start it. A home or binary path holding `"` or `%` gets no task (cmd.exe would read them); `oracle up` says so and you
+start the server yourself.
+
+`ox doctor` names the service behind a local server on each OS: launchd `dev.dotoracle.oracle` with its plist's log, systemd
+--user `oracle.service` with whether it starts at boot (linger) and its `journalctl` line, or the logon task with its `serve.log`.
+A service that is registered but not running fails the check, with the command that starts it; no service at all is noted, not
+failed, since the server may run by hand.
 
 The plan comes from a read-only look: `--plan`, or answering no, leaves every file as it was. What is already there is kept: an
 agent's existing `oracle` MCP server, a SessionStart hook already in place, a service file `oracle up` wrote before. A conflict (a
 service or a Cursor `oracle` entry that points at another Oracle, a settings file it cannot read) stops the plan and names the file;
 nothing is replaced. If an agent step fails, the run fails and says so; `oracle up --agents-only --agents <list> --ox-home <folder>`
-retries only the agents, on the seat already made. Unverified so far: the systemd --user path on a desktop and all of Windows.
+retries only the agents, on the seat already made. Unverified so far: the systemd --user path on a desktop, and the Windows logon task on a real logon (its parts are unit-tested on Linux).
+
+## The recall-quality gauge in `/health`
+
+`/health` carries `recall`: cov (did the page carry what the asker needed), nDCG (was it ranked where it should be), RQ,
+hit@1, over the frozen single-seed set `tools/use-bench/gold100-single.jsonl` at a named build, with one standing line.
+The server never computes it; it reads the scorer's file:
+
+    OX_HOME=<an eval seat> python3 -I tools/use-bench/rq_score.py tools/use-bench/gold100-single.jsonl \
+      --k 10 --out /var/lib/oracle-core/recall-quality.jsonl --commit $(git rev-parse HEAD)
+
+`ORACLE_RECALL_QUALITY_FILE` names another path (default `<ORACLE_HOME>/recall-quality.jsonl`). `state` is `measured`
+when the file's commit is this build, `stale` when it is another, `not measured` when there is no file. The caveat is in
+the line: multi-seed topics are excluded because a page of 10 cannot carry 40 needed records (tools/use-bench/RECALL-QUALITY.md).

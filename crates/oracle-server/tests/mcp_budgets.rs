@@ -192,10 +192,10 @@ fn the_inbox_answers_its_limit_in_every_list() {
     assert!(bytes * 4 < whole_bytes, "{bytes} bytes at limit 5, {whole_bytes} at 200");
 }
 
-/// Item 6, `oracle_brief`: the asks capped at ten with the rest counted, and the cortex counted on the server: what Blaze
+/// Item 6, `oracle_brief`: offered rows bounded with the rest counted, and the cortex counted on the server: what Blaze
 /// approved (the default node list's length) and the marks still waiting on his verdict.
 #[test]
-fn the_brief_counts_the_cortex_and_lists_ten_asks() {
+fn the_brief_counts_the_cortex_and_bounds_offers_and_combined_payload() {
     let mut f = Fixture::new();
     f.at = oracle_server::http::now_ms() - 30 * 60_000;
     let noor = SigningKey::from_bytes(&[5; 32]);
@@ -223,12 +223,16 @@ fn the_brief_counts_the_cortex_and_lists_ten_asks() {
     assert_eq!(counted["approved_nodes"], listed["count"], "the same count as the default node list");
     assert!(counted.get("nodes").is_none(), "no rows");
     assert_eq!(served.get("/cortex/marks?pending=1")["count"], counted["pending_marks"]);
-    let (r, _) = served.call("oracle_brief", json!({}));
+    let (r, bytes) = served.call("oracle_brief", json!({}));
     let v = &r["structuredContent"];
-    assert_eq!(v["cortex"], json!({"approved_nodes": 4, "pending_marks": 2}), "{v}");
-    assert_eq!((v["asks"]["rows"].as_array().map(Vec::len), v["asks"]["more"].as_u64()), (Some(10), Some(5)), "{}", v["asks"]);
-    assert_eq!(v["local"], served.get("/whoami")["local"], "the brief's local clock is the server's");
-    assert!(r["content"][0]["text"].as_str().unwrap().contains("CORTEX     4 approved nodes · 2 marks waiting"), "{r}");
+    assert_eq!(v["cortex"]["approved_nodes"],4);
+    assert_eq!(v["cortex"]["pending_marks"],2);
+    let shown=v["offered"]["rows"].as_array().unwrap().len();
+    assert!(shown<=5);
+    assert_eq!(v["offered"]["more"].as_u64(),Some((15-shown) as u64));
+    assert_eq!(v["local"].as_str().unwrap_or(""), served.get("/whoami")["local"].as_str().unwrap_or(""), "the brief's local clock is the server's");
+    assert!(r["content"][0]["text"].as_str().unwrap().contains("OFFERED · 15"), "{r}");
+    assert!(bytes <= 15*1024, "combined HTTP MCP answer is {bytes} bytes");
     let (full, _) = served.call("oracle_brief", json!({"full": true}));
     assert_eq!(full["structuredContent"]["asks"]["rows"].as_array().map(Vec::len), Some(15));
 }

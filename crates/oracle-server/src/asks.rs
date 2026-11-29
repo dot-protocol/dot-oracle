@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Candidates read per page of a tag, and how many pages of a tag are read: a tag's whole history up to
-/// CANDIDATE_CAP × CANDIDATE_PAGES messages (Emmy's Room contract, 2026-10-04: no cut by count). Only a tag
+/// CANDIDATE_CAP × CANDIDATE_PAGES messages (a seat's Room contract, 2026-10-04: no cut by count). Only a tag
 /// longer than that reports `capped`.
 pub const CANDIDATE_CAP: i64 = 500;
 pub const CANDIDATE_PAGES: usize = 40;
@@ -52,8 +52,8 @@ pub fn asks_a_question(text: &str) -> bool {
     b.iter().enumerate().any(|(i, &c)| c == b'?' && b.get(i + 1).is_none_or(|n| n.is_ascii_whitespace() || b"\"')*_]".contains(n)))
 }
 
-/// An ask nobody tagged (Blaze, 2026-10-08: Noor's questions to Rocky, written through a claude.ai connector
-/// with `to:rocky` and no `ask:`, sat unanswered because no list showed them). A message from someone else,
+/// An ask nobody tagged (the owner, 2026-10-08: a seat's questions to a seat, written through a claude.ai connector
+/// with `to:agent` and no `ask:`, sat unanswered because no list showed them). A message from someone else,
 /// in the last [`IMPLIED_MS`], that declares no ask and is not a note, status or receipt, and asks a question
 /// in its words, asks the seats it names for a reply. Read the same way whoever wrote it: connector, ox, web, kernel.
 pub fn implies_ask(o: &Observation, aliases: &Aliases, me: &str, now_ms: i64) -> bool {
@@ -103,9 +103,14 @@ pub struct AskRow {
     pub gap: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub choice: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub picks: Option<Vec<u32>>,
     /// The decide as surfaces draw it: options, the asker's pick, the choice (`decide_view`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decide: Option<serde_json::Value>,
+    /// An owner act that carries words instead of buttons: why it needs them (cargo `text_reason`, docs/BRIDGE-CONTRACT.md § Owner asks).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub by_ms: Option<i64>,
     pub overdue: bool,
@@ -148,9 +153,9 @@ pub struct Asks {
     /// Asks to me I marked later, whose time has not come: they come back to waiting_on_me by themselves.
     pub later: Vec<AskRow>,
     /// Asks to me or by me whose time has passed (its `by:` expiry, or the fuse of an undeclared question), still
-    /// unanswered: set aside, readable here, never on an open list (Blaze, 4 Nov 2026: "anything that is being asked
+    /// unanswered: set aside, readable here, never on an open list (the owner, 4 Nov 2026: "anything that is being asked
     /// … is due right now … only a project or outcome might have an expiry. After that, it should not stay clogged in
-    /// the open things … kept aside or archived"; Rocky's record).
+    /// the open things … kept aside or archived"; a seat's record).
     pub aside: Vec<AskRow>,
     /// True when a candidate read hit its cap: older asks may be missing.
     pub capped: bool,
@@ -172,23 +177,45 @@ pub struct Totals {
     pub aside: usize,
 }
 
+/// Is this cargo a tick-box decide (`multi: true`)?
+pub fn is_multi(cargo: Option<&str>) -> bool {
+    cargo.and_then(|c| serde_json::from_str::<serde_json::Value>(c).ok()).is_some_and(|v| v.get("multi").and_then(|m| m.as_bool()) == Some(true))
+}
+
 /// `options` from a cargo string: the labels, when it carries a list of strings.
 pub fn options_of(cargo: Option<&str>) -> Option<Vec<String>> {
     let v: serde_json::Value = serde_json::from_str(cargo?).ok()?;
     v.get("options")?.as_array()?.iter().map(|o| o.as_str().map(str::to_owned)).collect()
 }
 
-/// A decide as every surface draws it (Blaze, 27 Oct 2026: "select options like on the bridge", then "build it properly to
+/// A decide as every surface draws it (the owner, 27 Oct 2026: "select options like on the bridge", then "build it properly to
 /// be oracle native"): the options, the asker's pick with why (cargo.recommendation, b00ddf5), and the option the earliest
 /// choosing reply picked (`choice:<n>`, judged by the projection), with its label. One derivation for the Bridge, the inbox
 /// and the room; a pick or a choice outside the options is not reported.
-pub fn decide_view(cargo: Option<&str>, choice: Option<u32>) -> Option<serde_json::Value> {
+/// A tick-box decide (cargo `multi: true`, the owner 11 Nov 2026: "I should be able to select the list … which one should be
+/// deleted, which one should be kept") reports `multi`, the boxes the asker would tick (`recommendation.options`) and the
+/// boxes the answer ticked (`picks`, with their labels in `picked`; both empty when it ticked none).
+pub fn decide_view(cargo: Option<&str>, choice: Option<u32>, picks: Option<&[u32]>) -> Option<serde_json::Value> {
     let options = options_of(cargo)?;
     if options.len() < 2 {
         return None;
     }
     let v: serde_json::Value = serde_json::from_str(cargo?).ok()?;
     let in_range = |n: u64| n >= 1 && n as usize <= options.len();
+    if is_multi(cargo) {
+        let mut out = serde_json::json!({"options": options, "multi": true});
+        if let Some(r) = v.get("recommendation") {
+            if let Some(list) = r.get("options").and_then(|l| l.as_array()) {
+                let ticks: Vec<u64> = list.iter().filter_map(|n| n.as_u64()).filter(|n| in_range(*n)).collect();
+                out["recommendation"] = serde_json::json!({"options": ticks, "why": r.get("why").and_then(|w| w.as_str()).unwrap_or("")});
+            }
+        }
+        if let Some(p) = picks.filter(|p| p.iter().all(|n| in_range(u64::from(*n)))) {
+            out["picks"] = serde_json::json!(p);
+            out["picked"] = serde_json::json!(p.iter().map(|n| options[*n as usize - 1].clone()).collect::<Vec<_>>());
+        }
+        return Some(out);
+    }
     let recommendation = v.get("recommendation").and_then(|r| {
         let n = r.get("option")?.as_u64().filter(|n| in_range(*n))?;
         Some(serde_json::json!({"option": n, "why": r.get("why").and_then(|w| w.as_str()).unwrap_or("")}))
@@ -204,6 +231,13 @@ pub fn decide_view(cargo: Option<&str>, choice: Option<u32>) -> Option<serde_jso
     Some(out)
 }
 
+/// An owner act's `text_reason`: why it asks for words and offers no buttons (cargo, docs/BRIDGE-CONTRACT.md § Owner asks). Only a non-blank string.
+pub fn text_reason_of(cargo: Option<&str>) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(cargo?).ok()?;
+    let r = v.get("text_reason")?.as_str()?.trim();
+    (!r.is_empty()).then(|| r.to_owned())
+}
+
 /// `gap` from a cargo string (docs/GAP.md), when it carries one as an object.
 pub fn gap_of(cargo: Option<&str>) -> Option<serde_json::Value> {
     let mut v: serde_json::Value = serde_json::from_str(cargo?).ok()?;
@@ -213,8 +247,8 @@ pub fn gap_of(cargo: Option<&str>) -> Option<serde_json::Value> {
 /// The seats a message names with an @mention in its text (the store indexes them as `mention:<seat>`,
 /// but they are not among the signed tags, so they are read from the words).
 ///
-/// A handle in quotes or code is a reference, not an address (Emmy, 2026-10-04):
-/// Rocky's trace said "'@blaze' match is case-sensitive" about a regex and that put the trace on Blaze's list. Text in
+/// A handle in quotes or code is a reference, not an address (a seat, 2026-10-04):
+/// A seat's trace said "'@owner' match is case-sensitive" about a regex and that put the trace on the owner's list. Text in
 /// backticks, and a short quoted span ('…', "…", ‘…’, “…”) that opens after a space or bracket and closes before
 /// a space or punctuation, is set aside before the @handles are read. An apostrophe inside a word opens nothing.
 fn mentioned(o: &Observation, seats: &BTreeSet<String>) -> Vec<String> {
@@ -292,7 +326,7 @@ fn points_at(tags: &[String]) -> impl Iterator<Item = &str> {
 }
 
 /// The seat's three lists as of `now_ms`, optionally in one room.
-/// `GET /asks`, answered once per change (Blaze's go, 17 Oct 2026). Measured that day:
+/// `GET /asks`, answered once per change (the owner's go, 17 Oct 2026). Measured that day:
 /// the clients on one Mac asked /asks 72 times in three minutes, every answer walking every ask's thread to its end, and
 /// the server sat near 150% CPU. Now a question's answer is kept with the newest seq it was computed at: asked again while
 /// nothing new was written, it costs one indexed lookup (for up to `MAX_AGE_MS`, so the time-dependent parts move on).
@@ -311,6 +345,65 @@ struct Kept {
     seq: i64,
     at_ms: i64,
     value: Arc<serde_json::Value>,
+    /// Every room the kept answer holds an ask in, and the names the seat answers to: what a later write is checked against.
+    rooms: std::collections::BTreeSet<String>,
+    names: std::collections::BTreeSet<String>,
+}
+
+/// How many of the newest records are read to decide whether a kept answer still stands. More new records than this
+/// since the answer was kept, and it is walked again.
+const SCAN: i64 = 200;
+
+fn rooms_of(v: &serde_json::Value, out: &mut std::collections::BTreeSet<String>) {
+    match v {
+        serde_json::Value::Object(m) => {
+            if let Some(serde_json::Value::String(r)) = m.get("room") {
+                out.insert(r.clone());
+            }
+            m.values().for_each(|x| rooms_of(x, out));
+        }
+        serde_json::Value::Array(a) => a.iter().for_each(|x| rooms_of(x, out)),
+        _ => {}
+    }
+}
+
+impl Kept {
+    /// Whether nothing written after this answer was kept can have changed it. A record can change a seat's asks only
+    /// if the seat wrote it (a reply, a mark, a new ask of its own), if it is addressed to the seat or names it (a new
+    /// ask to it), or if it sits in a room where the seat already has an ask (a reply, a mark or a close on one: a
+    /// thread never leaves its room). Everything else, which is most of what a busy Oracle writes, leaves the answer
+    /// as it was. Measured on 13 Nov 2026: a walk cost 5 to 17 s, about 47 of them in five minutes, because any write
+    /// anywhere threw every seat's answer away; two workers were pinned and every room read waited behind them
+    /// (the owner: 'I send a message and it takes too many seconds before my message appears').
+    fn untouched(&self, s: &Store, newest: i64) -> Result<bool> {
+        let news = s.recent(None, SCAN, None)?;
+        if news.len() as i64 >= SCAN && news.last().is_some_and(|o| o.seq > self.seq) {
+            return Ok(false);
+        }
+        let names = &self.names;
+        let named = |h: &str| { let h = h.trim_start_matches('@'); names.contains(h) || h == "owner" || h == "all" || h == "everyone" };
+        for o in news.iter().take_while(|o| o.seq > self.seq) {
+            if o.seq > newest {
+                continue;
+            }
+            if names.contains(&o.author) || self.rooms.contains(&o.channel) {
+                return Ok(false);
+            }
+            // Two kinds of record reach across rooms and names. A new alias table changes which seat a name stands
+            // for (core-ci e2e, 13 Nov 2026: after `alias set agent-old agent` the ask to agent-old was still served as
+            // open). An annotation can turn an older message, which named the seat without asking, into an ask.
+            if (o.channel == crate::alias::ROOM && o.content.starts_with(crate::alias::FACE)) || o.tags.iter().any(|t| t.starts_with("annotates:")) {
+                return Ok(false);
+            }
+            if o.tags.iter().any(|t| ["to:", "mention:", "for:", "cc:", "on-behalf-of:", "decider:"].iter().any(|p| t.strip_prefix(p).is_some_and(named))) {
+                return Ok(false);
+            }
+            if names.iter().any(|n| o.content.contains(&format!("@{n}"))) || o.content.contains("@owner") {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 pub const MAX_AGE_MS: i64 = 60_000;
@@ -330,9 +423,10 @@ impl AsksCache {
         // One walk per question at a time: a concurrent request waits on this lock, then finds the answer just kept.
         let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
         let newest = s.recent(None, 1, None)?.first().map_or(0, |o| o.seq);
-        if let Some(k) = kept.as_ref() {
+        if let Some(k) = kept.as_mut() {
             let age = now_ms - k.at_ms;
-            if k.seq == newest && (0..MAX_AGE_MS).contains(&age) {
+            if (0..MAX_AGE_MS).contains(&age) && (k.seq == newest || k.untouched(s, newest)?) {
+                k.seq = newest;   // what was written since is known not to touch it: not read again
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(k.value.clone());
             }
@@ -340,7 +434,18 @@ impl AsksCache {
         let out = asks_for(s, seat, room, filter, now_ms)?;
         let value = Arc::new(serde_json::to_value(&out).map_err(|e| StoreError::Internal(e.to_string()))?);
         self.walks.fetch_add(1, Ordering::Relaxed);
-        *kept = Some(Kept { seq: newest, at_ms: now_ms, value: value.clone() });
+        let mut rooms = std::collections::BTreeSet::new();
+        rooms_of(&value, &mut rooms);
+        let mut names: std::collections::BTreeSet<String> = [seat.to_string()].into();
+        if let Some(serde_json::Value::String(c)) = value.get("canonical") {
+            names.insert(c.clone());
+        }
+        // Every label that stands for this seat: a message to an old name is a message to the seat.
+        let aliases = s.seat_aliases();
+        let me = canon(&aliases, seat).to_owned();
+        names.extend(aliases.iter().filter(|(_, to)| **to == me).map(|(label, _)| label.clone()));
+        names.insert(me);
+        *kept = Some(Kept { seq: newest, at_ms: now_ms, value: value.clone(), rooms, names });
         Ok(value)
     }
 }
@@ -437,7 +542,7 @@ pub fn per_frontier(index: &HashMap<&str, Vec<&Observation>>, ids: &BTreeSet<Str
 /// (`THREAD_HOPS`), scan cap (`THREAD_SCAN`) and newest-`max` truncation, in the same order as the per-root walk;
 /// only the fetch is shared: per level one chunked, unlimited resolvers query over every root's frontier, each
 /// root then taking what its own query would have returned (`per_frontier`). Same members per root (tests/asks.rs
-/// proves it on Emmy's two-roots-of-2,000, a 70-deep chain, a cycle, a shared descendant and an over-cap thread);
+/// proves it on a seat's two-roots-of-2,000, a 70-deep chain, a cycle, a shared descendant and an over-cap thread);
 /// one query per level instead of one per root per level (21 Oct: ~1,000 roots a call, 1.9 s p50 on /asks).
 pub fn thread_members_batched(s: &Store, roots: &[String], max: usize) -> Result<BTreeMap<String, Vec<Observation>>> {
     thread_members_batched_timed(s, roots, max, &mut Phases::default())
@@ -506,7 +611,7 @@ pub fn thread_members_batched_timed(s: &Store, roots: &[String], max: usize, ph:
 /// its own seen set and the `THREAD_HOPS` cap, stops at a missing or repeated parent where the per-record walk
 /// stops; only the parent lookups are shared, one chunked query per hop over every walk's next parent
 /// (`Store::get_many`). Same root per candidate; one query per level instead of one per candidate per hop
-/// (21 Oct: rocky's view made 6,498 parent loads).
+/// (21 Oct: a seat's view made 6,498 parent loads).
 pub fn thread_roots_batched(s: &Store, candidates: &BTreeMap<String, Observation>) -> Result<BTreeMap<String, Observation>> {
     thread_roots_batched_timed(s, candidates, &mut Phases::default())
 }
@@ -557,8 +662,8 @@ pub fn thread_roots_batched_timed(s: &Store, candidates: &BTreeMap<String, Obser
 }
 
 /// The count answer (`GET /asks?count=1`): the lists' lengths from an /asks answer, and no rows. Every `ox` command ends
-/// with a footer that fetched the open asks whole only to count them: 168 KB for seat rocky, about 2.5 s over the
-/// tailnet, longer than the footer's budget, so every command printed "footer unavailable" (Rocky, 1 Nov 2026). The
+/// with a footer that fetched the open asks whole only to count them: 168 KB for seat agent, about 2.5 s over the
+/// tailnet, longer than the footer's budget, so every command printed "footer unavailable" (a seat, 1 Nov 2026). The
 /// numbers are the totals counted before the lists were cut to LIST_CAP, so they hold for a seat with more asks than that.
 pub fn counts(asks: &serde_json::Value) -> serde_json::Value {
     let t = &asks["totals"];
@@ -698,8 +803,8 @@ fn asks_settled_from(s: &Store, seat: &str, room: Option<&str>, filter: StateFil
         }
     }
     // A question to several seats is each one's: another addressee's answer settles it for its author,
-    // not for the seat that has not answered (Blaze, 2026-10-08: Emmy answered Noor's question to Emmy and
-    // Rocky, and Rocky's part of it left his list).
+    // not for the seat that has not answered (the owner, 2026-10-08: a seat answered a seat's question to a seat and
+    // A seat, and a seat's part of it left his list).
     let mut still_mine: BTreeSet<String> = BTreeSet::new();
     ph.lap("candidates.implied.filter");
 
@@ -755,7 +860,7 @@ fn asks_settled_from(s: &Store, seat: &str, room: Option<&str>, filter: StateFil
             Walk::PerRoot => "members.query",
         });
         // What points straight at an ask belongs to its judgement however deep the ask sits. Until 2026-10-16 the walk
-        // stopped at four levels, so an ask at depth 4 never saw its own closes, answers or its author's annotation (Bobby's,
+        // stopped at four levels, so an ask at depth 4 never saw its own closes, answers or its author's annotation (a seat's,
         // closed twice and still listed, 2026-09-30), and an ask deeper than that was
         // never judged at all (tests/asks.rs, an_ask_deep_in_a_long_exchange_is_on_both_lists). The walk now reads to the
         // end; this stays for a thread longer than the 300 members it keeps.
@@ -796,9 +901,9 @@ fn asks_settled_from(s: &Store, seat: &str, room: Option<&str>, filter: StateFil
                 continue;
             }
             // Withdrawn, replaced, or aged out with no clock on it: not on anyone's list.
-            // An unanswered ask does not stop needing someone because a clock passed (Blaze 2026-09-30; Emmy's Room
+            // An unanswered ask does not stop needing someone because a clock passed (the owner 2026-09-30; a seat's Room
             // contract 2026-10-04: independent of age). Expired by its intent's default fuse is listed and marked `aged`;
-            // withdrawn or replaced is not, and neither is an ask whose author set its own `ttl:` (Blaze 2026-10-10: the
+            // withdrawn or replaced is not, and neither is an ask whose author set its own `ttl:` (the owner 2026-10-10: the
             // author's fuse ends it; tests/inbox_marks.rs).
             let author_fuse = o.tags.iter().any(|t| t.starts_with("ttl:"));
             let live = matches!(v.state, State::Open | State::Closed) || (v.state == State::Expired && !author_fuse);
@@ -867,7 +972,7 @@ fn asks_settled_from(s: &Store, seat: &str, room: Option<&str>, filter: StateFil
             let state = if said_done || done_by.is_some() { "done" } else if v.answered_by.is_some() || resolved { "answered" } else { "open" };
             let named = addressed(&v.to, o, &seats);
             // A seat named with others keeps its own part open until it answers (reply) or delivers (act, review):
-            // Jobs' result on Round 51, an act ask to Jobs and Rocky, took it off Rocky's list too (2026-10-10).
+            // Jobs' result on an earlier review, an act ask to Jobs and a seat, took it off a seat's list too (2026-10-10).
             let mine_answered = match v.ask {
                 Ask::Reply => all.iter().any(|a| a.created_ms > o.created_ms && same(&aliases, &a.author, &me) && projection::is_speech(&a.tags)),
                 Ask::Act | Ask::Review => answers.iter().any(|a| {
@@ -897,7 +1002,9 @@ fn asks_settled_from(s: &Store, seat: &str, room: Option<&str>, filter: StateFil
                 options: options_of(o.cargo.as_deref()).unwrap_or_default(),
                 gap: gap_of(o.cargo.as_deref()),
                 choice: v.choice,
-                decide: if v.ask.as_str() == "decide" { decide_view(o.cargo.as_deref(), v.choice) } else { None },
+                picks: v.picks.clone(),
+                decide: if matches!(v.ask.as_str(), "decide" | "act") { decide_view(o.cargo.as_deref(), v.choice, v.picks.as_deref()) } else { None },
+                text_reason: if v.ask.as_str() == "act" { text_reason_of(o.cargo.as_deref()) } else { None },
                 by_ms: v.by_ms,
                 overdue: v.overdue,
                 aged: v.state == State::Expired && v.by_ms.is_none(),
@@ -927,7 +1034,7 @@ fn asks_settled_from(s: &Store, seat: &str, room: Option<&str>, filter: StateFil
     // asks cache's own age bounds how late it shows).
     let deferred = |r: &AskRow| my_mark(r) == Some("later") && r.later_until.get(&me).is_some_and(|u| *u > now_ms);
     // An ask is due the moment it is asked; its `by:` is when it expires, not when it is due. Past it (or past the fuse
-    // of an undeclared question) and still open, it is set aside: off every open list, kept readable (Blaze, 4 Nov 2026).
+    // of an undeclared question) and still open, it is set aside: off every open list, kept readable (the owner, 4 Nov 2026).
     let expired = |r: &AskRow| r.overdue || r.aged;
     let mut aside: Vec<AskRow> = rows.iter().filter(|r| expired(r) && ((to_me(r) && !deferred(r)) || (open(r) && wrote(r)))).cloned().collect();
     let mut later: Vec<AskRow> = rows.iter().filter(|r| to_me(r) && deferred(r) && !expired(r)).cloned().collect();
@@ -964,7 +1071,7 @@ fn asks_settled_from(s: &Store, seat: &str, room: Option<&str>, filter: StateFil
         aside: aside.len(),
     };
     // A list over the cap keeps its NEWEST rows, in the order above (23 Oct: with 200 old asks open, `ox close` refused
-    // a seat's own ask of five minutes ago, because the cut kept the 200 oldest and the closer reads this list; Emmy's
+    // A seat's own ask of five minutes ago, because the cut kept the 200 oldest and the closer reads this list; a seat's
     // repro). done_today is newest first already.
     for l in [&mut waiting_on_me, &mut im_waiting_on, &mut acked, &mut stuck, &mut later, &mut aside] {
         keep_newest(l, LIST_CAP);
@@ -1090,11 +1197,19 @@ mod tests {
         assert_eq!(gap_of(Some(r#"{"options":["a","b"]}"#)), None);
         // decide_view: options, the asker's pick, the choice with its label; out-of-range picks and choices are dropped.
         let c = r#"{"options":["Ship now","Wait for CI"],"recommendation":{"option":2,"why":"CI first"}}"#;
-        assert_eq!(decide_view(Some(c), None), Some(serde_json::json!({"options":["Ship now","Wait for CI"],"recommendation":{"option":2,"why":"CI first"}})));
-        assert_eq!(decide_view(Some(c), Some(1)).unwrap()["chosen"], "Ship now");
-        assert!(decide_view(Some(c), Some(3)).unwrap().get("choice").is_none(), "a choice the ask does not offer is not reported");
-        assert!(decide_view(Some(r#"{"options":["a","b"],"recommendation":{"option":9}}"#), None).unwrap().get("recommendation").is_none());
-        assert_eq!(decide_view(Some(r#"{"options":["only"]}"#), None), None, "one option is not a decide");
+        assert_eq!(decide_view(Some(c), None, None), Some(serde_json::json!({"options":["Ship now","Wait for CI"],"recommendation":{"option":2,"why":"CI first"}})));
+        assert_eq!(decide_view(Some(c), Some(1), None).unwrap()["chosen"], "Ship now");
+        assert!(decide_view(Some(c), Some(3), None).unwrap().get("choice").is_none(), "a choice the ask does not offer is not reported");
+        assert!(decide_view(Some(r#"{"options":["a","b"],"recommendation":{"option":9}}"#), None, None).unwrap().get("recommendation").is_none());
+        assert_eq!(decide_view(Some(r#"{"options":["only"]}"#), None, None), None, "one option is not a decide");
+        // tick boxes: multi, the asker's ticks, the answer's picks with labels; a pick the ask does not offer is not reported
+        let m = r#"{"options":["Bin","Game","Backup"],"multi":true,"recommendation":{"options":[1,2,9],"why":"both come back"}}"#;
+        assert_eq!(decide_view(Some(m), None, None), Some(serde_json::json!({"options":["Bin","Game","Backup"],"multi":true,"recommendation":{"options":[1,2],"why":"both come back"}})));
+        let d = decide_view(Some(m), None, Some(&[1, 3])).unwrap();
+        assert_eq!((d["picks"].clone(), d["picked"].clone()), (serde_json::json!([1, 3]), serde_json::json!(["Bin", "Backup"])));
+        assert_eq!(decide_view(Some(m), None, Some(&[])).unwrap()["picked"], serde_json::json!([]), "ticking nothing is an answer");
+        assert!(decide_view(Some(m), None, Some(&[4])).unwrap().get("picks").is_none());
+        assert!(decide_view(Some(c), None, Some(&[1])).unwrap().get("picks").is_none(), "picks mean nothing on a pick-one decide");
         assert_eq!(gap_of(Some(r#"{"gap":"who?"}"#)), None);
         assert_eq!(gap_of(None), None);
     }

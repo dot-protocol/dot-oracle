@@ -76,7 +76,7 @@ pub fn map_of(s: &Store, room: &str, terms: Option<&Value>, now: i64) -> Result<
     let open_threads: i64 = c.query_row("SELECT COUNT(*) FROM thread WHERE channel=?1 AND state='open'", params![room], |r| r.get(0)).unwrap_or(0);
     let words = terms.map(|t| words_of(t, room, 8)).unwrap_or_default();
     // How much of the room is an import (a claude.ai export): its seats line counts the last 30 days of writers, so a room of
-    // imported chats read "seats noor 6, shannon 1" for 20,396 records (31 Oct 2026, #illuminati).
+    // imported chats read "seats agent 6, agent 1" for 20,396 records (31 Oct 2026, #illuminati).
     let imported: i64 = c
         .query_row("SELECT COUNT(*) FROM observations WHERE channel=?1 AND content LIKE '[CLAUDE-EXPORT%'", params![room], |r| r.get(0))
         .unwrap_or(0);

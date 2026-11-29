@@ -1,4 +1,4 @@
-//! The hallway (Round 45, Jobs' second page): every room in one read, each with its signed State's current and next
+//! The hallway (an earlier review, Jobs' second page): every room in one read, each with its signed State's current and next
 //! lines and its oldest open ask, every line naming the observation it came from. Read on request from the room index
 //! and the State fold; nothing is stored. A room whose State is missing says so; it is never filled in.
 use crate::store::{Result, Store};

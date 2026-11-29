@@ -1,7 +1,7 @@
-//! Live state keeps its head, not every revision (Rocky and Blaze, 2026-09-30: `#feeds` refilled at about 3,100 rows a day, each a full copy of a status that
+//! Live state keeps its head, not every revision (a seat and the owner, 2026-09-30: `#feeds` refilled at about 3,100 rows a day, each a full copy of a status that
 //! only the newest of which is true).
 //!
-//! A state write is *live* when it is tagged `live-state`, or its owner is a machine ([`MACHINE_OWNERS`]). When a live write becomes the head of its subject
+//! A state write is *live* when it is tagged `live-state`, or its owner is a machine (the site's `machine_seats`, site.rs). When a live write becomes the head of its subject
 //! and the head it replaced was live and named the SAME state word, the replaced observation is deleted, with everything derived from it (search row, tags,
 //! room-index rows, source, the room's count). A change of state word (`running` to `failed`) is history and stays, so a subject keeps one row per stretch of
 //! one word, the newest of the stretch. A revision that something points at (a reply, an annotation, a mark: a `re:<id>` tag or a thread of its own) is kept.
@@ -13,11 +13,9 @@ use crate::store::Result;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use std::collections::BTreeMap;
 
-/// Owners whose state is a reading of a machine, live without the tag.
-pub const MACHINE_OWNERS: [&str; 2] = ["estate", "hustler-book"];
-
+/// Owners whose state is a reading of a machine, live without the tag: the site's `machine_seats` (site.rs).
 fn machine(owner: &str) -> bool {
-    MACHINE_OWNERS.contains(&owner)
+    crate::site::is_machine(owner)
 }
 
 /// The head a subject has now: (seq, state word, owner). Read it before the head moves.

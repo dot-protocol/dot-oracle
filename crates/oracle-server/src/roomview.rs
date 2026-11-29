@@ -1,4 +1,4 @@
-//! A room as its reader sees it (room-view/1; Emmy's contract, 29 Oct 2026).
+//! A room as its reader sees it (room-view/1; a seat's contract, 29 Oct 2026).
 //!
 //! `GET /rooms/:room/view` is the public room projection (public.rs: State, claims, messages) for any room the caller's own
 //! seat may read, private rooms included, with the room's visibility and what the caller may do there. `GET /rooms/mine` lists
@@ -7,7 +7,7 @@
 //! names a room the caller may not read is left out. State and messages are the room's own records only: what they reference
 //! elsewhere (a reply:, closes: or file: tag, an id in their text) stays an opaque id, and no content of another room is ever
 //! projected here; opening it is a separate request the caller's own scope decides. Answers are never cached (`Cache-Control: private, no-store`), so a
-//! revocation holds on the next request. AXXIS reads with the signed-in member's own scoped credential, never an owner token.
+//! revocation holds on the next request. The web client reads with the signed-in member's own scoped credential, never an owner token.
 
 use crate::http::{principal, App};
 use crate::store::{Principal, Scope, Store, StoreError};
@@ -31,7 +31,7 @@ pub struct Access {
 /// every public seat, seatrooms.rs and publicseats.rs) bounds everything, private rooms included; within it a private room is
 /// closed to every seat that is not its member, studio seats and the owner included (privaterooms.rs); a registry seat with no
 /// scope reads every room that exists. Write needs a write token, write scope where there is one, and membership where private.
-/// Emmy's review of 97627eb: membership is intersected with the scope, never a way around it.
+/// A seat's review of 97627eb: membership is intersected with the scope, never a way around it.
 pub fn access(s: &Store, public: &[crate::public::PublicRoom], who: &Principal, room: &str) -> Result<Option<Access>, StoreError> {
     let scope = s.seat_rooms_for(&who.handle)?;
     if crate::publicseats::is_public_handle(&who.handle) && scope.is_none() {

@@ -48,7 +48,7 @@ fn hex(bytes: &[u8]) -> String {
 pub const MAX_INPUT: u64 = 64 * 1024;
 
 /// Read at most MAX_INPUT bytes and refuse anything longer, so nothing past the cap can hide behind a valid request
-/// (Emmy, PR 113 review: a take() alone signs the first 64 KiB and silently drops the rest).
+/// (a seat, PR 113 review: a take() alone signs the first 64 KiB and silently drops the rest).
 pub fn read_bounded(r: impl Read) -> Result<String> {
     let mut buf = Vec::new();
     r.take(MAX_INPUT + 1).read_to_end(&mut buf)?;

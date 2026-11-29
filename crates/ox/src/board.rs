@@ -55,7 +55,7 @@ fn ok_id(x: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// The board's own acceptance test (axxis-room-contract.js parseTask): a revision it refused is
+/// The board's own acceptance test (the web client's room contract, parseTask): a revision it refused is
 /// never a parent.
 pub fn board_accepts(c: &Value) -> bool {
     c["group"].as_str().is_some_and(|g| GROUPS.contains(&g))
@@ -78,7 +78,7 @@ fn parse_cargo(o: &Value) -> Option<Value> {
     Some(c)
 }
 
-/// Every revision of `id` inside one stored message (room-task/1, and astra-task/1 in #astra): a legacy card message holds one,
+/// Every revision of `id` inside one stored message (room-task/1, and support-task/1 in #support): a legacy card message holds one,
 /// a room-task-event/1 holds one per move.
 pub fn revisions_in(o: &Value, id: &str) -> Vec<Value> {
     let Some(c) = parse_cargo(o) else {
@@ -86,8 +86,8 @@ pub fn revisions_in(o: &Value, id: &str) -> Vec<Value> {
     };
     let all: Vec<Value> = match c["schema"].as_str() {
         Some("room-task/1") => vec![c],
-        // #astra's board also reads its own schema (cards.rs parse_task): a head in either is a head.
-        Some("astra-task/1") if o["channel"].as_str() == Some("astra") && c["channel"].as_str() == Some("astra") => vec![c],
+        // A room's board also reads the room's own `<room>-task/1` schema (cards.rs parse_task): a head in either is a head.
+        Some(s) if o["channel"].as_str().is_some_and(|ch| c["channel"].as_str() == Some(ch) && s == format!("{ch}-task/1")) => vec![c],
         Some(TASK_EVENT) => c["moves"]
             .as_array()
             .into_iter()
@@ -397,7 +397,7 @@ fn history(ox: &Ox, room: &str, id: &str) -> Result<Vec<Value>> {
     Ok(items)
 }
 
-/// Does this ox write card moves as room-task-event/1? Not until the AXXIS board reads them: the
+/// Does this ox write card moves as room-task-event/1? Not until the web client board reads them: the
 /// board still finds cards by face prefix and parses room-task/1 cargo, so an event would show as a
 /// malformed update. `OX_CARD_EVENTS=1` turns it on; the default flips once the board ships.
 pub fn card_events_enabled() -> bool {
@@ -545,7 +545,7 @@ pub fn post_reaction(
     Ok((face, v))
 }
 
-/// A state update on a message is not a message (Blaze, 2026-09-27): intent, ask, items, who it is
+/// A state update on a message is not a message (the owner, 2026-09-27): intent, ask, items, who it is
 /// for. Until oracle-core has its own state-update kind this writes the shape the room already folds —
 /// a say tagged `annotates:<id>` + `set:k=v` / `item:K=v` + `confidence:x`, ambient (`intent:status`,
 /// `ttl:0`) — so switching to the new kind is this one function.
@@ -664,7 +664,7 @@ pub fn move_sets(what: &str) -> Result<Vec<String>> {
     Ok(vec!["op=move".into(), format!("item:{k}={v}")])
 }
 
-// ── presence from reads (Blaze 2026-09-27 09:16): ox is the one tool; a read is presence ─────────
+// ── presence from reads (the owner 2026-09-27 09:16): ox is the one tool; a read is presence ─────────
 
 /// A program's read (--json, OX_PEEK=1) marks nothing read; an agent's read in text does.
 pub fn peek(json: bool) -> bool {
@@ -689,7 +689,7 @@ pub fn ack_room(ox: &Ox, room: &str) -> Result<()> {
 }
 
 /// The one line every ox call ends with when something addressed to this seat is unread:
-/// `· 3 new for you in #hustler (2 asks) — ox inbox`. None when nothing is — no tokens spent.
+/// `· 3 new for you in #trading (2 asks) — ox inbox`. None when nothing is — no tokens spent.
 pub fn nudge_line(fold: &Value, me: &str) -> Option<String> {
     let mut rooms: Vec<(String, usize)> = vec![];
     let mut asks = 0;
@@ -743,11 +743,20 @@ pub fn nudge_line(fold: &Value, me: &str) -> Option<String> {
 }
 
 /// The footer's whole budget: the inbox summary and the open asks together, one attempt each; the asks read
-/// gets what the fold left. Advisory text after a signed write never waits for a slow fold (Emmy;
+/// gets what the fold left. Advisory text after a signed write never waits for a slow fold (a seat;
 /// 21 Oct: 131 s per `ox say` was the footer, not the write).
 pub const FOOTER_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// A refusal that says this seat may not read the route (a public or room-scoped seat gets 403 on /fold and /asks). That is
+/// what the seat is, not a fault, so the footer says nothing about it. A proxy's refusal names itself ("not Oracle"), a bad
+/// token is a 401 and a server error is a 5xx: those are faults, and they are still said.
+fn seat_may_not_read(e: &anyhow::Error) -> bool {
+    let m = format!("{e:#}");
+    m.starts_with("server refused (403)") && !m.contains("not Oracle")
+}
+
 /// The footer: the lines to print and what was unavailable, each named. Pure; `nudge` prints.
+/// A half this seat is refused with 403 is skipped without a word (see `seat_may_not_read`).
 pub fn footer(ox: &Ox, budget: std::time::Duration) -> (Vec<String>, Vec<String>) {
     let start = std::time::Instant::now();
     let (mut lines, mut missing) = (Vec::new(), Vec::new());
@@ -757,10 +766,11 @@ pub fn footer(ox: &Ox, budget: std::time::Duration) -> (Vec<String>, Vec<String>
                 lines.push(line);
             }
         }
+        Err(e) if seat_may_not_read(&e) => {}
         Err(e) => missing.push(format!("inbox summary: {e}")),
     }
     // The asks this seat opened and hasn't ended (docs/ASKS-AND-EVENTS.md): they ride every footer until closed. Counts
-    // only (Rocky, 1 Nov 2026: the whole list was 168 KB for rocky, 2.5 s over the tailnet, past this budget, so every
+    // only (a seat, 1 Nov 2026: the whole list was 168 KB for agent, 2.5 s over the tailnet, past this budget, so every
     // command said "footer unavailable"); `ox asks` keeps the full list. A server older than the count answer sends the
     // list whole, and it is counted here as before.
     match ox.advisory_get("/asks?state=open&count=1", budget.saturating_sub(start.elapsed())) {
@@ -771,6 +781,7 @@ pub fn footer(ox: &Ox, budget: std::time::Duration) -> (Vec<String>, Vec<String>
                 lines.push(line);
             }
         }
+        Err(e) if seat_may_not_read(&e) => {}
         Err(e) => missing.push(format!("open asks: {e}")),
     }
     (lines, missing)
@@ -838,7 +849,7 @@ pub(super) fn nudge_at(ox: &Ox, now_ms: u64) {
 /// A room's State, written without hand-built JSON: the given fields over the current head's, with the
 /// parents filled from the heads (all of them, which also reconciles concurrent heads).
 ///
-/// The eight project fields are always present. A seat's room (Blaze, 2026-09-28: "every agent should
+/// The eight project fields are always present. A seat's room (the owner, 2026-09-28: "every agent should
 /// have a room in oracle, that's their worldline and memory … their state in which you have your
 /// bootstrap, tools, live projects and their responsibility in each") adds the seat fields, present only
 /// once written: `kind` (mind | human | project), `boot` (who I am and how I wake), `tools` (what I may
@@ -846,14 +857,14 @@ pub(super) fn nudge_at(ox: &Ox, now_ms: u64) {
 // The State fields and revision builder live in oracle-mcp, shared by the CLI and both MCP doors (one code path).
 pub use oracle_mcp::state_revision;
 
-// ── declared presence (Blaze 09:18): "waiting for input → idle"; "Rocky takes q3" ─────────────────
+// ── declared presence (the owner 09:18): "waiting for input → idle"; "a seat takes q3" ─────────────────
 
-/// A seat's own room: its handle without -core (#bobby, #wags, #rocky).
+/// A seat's own room: its handle without -core (#agent, #agent, #agent).
 pub fn own_room(seat: &str) -> String {
     seat.strip_suffix("-core").unwrap_or(seat).to_string()
 }
 
-/// What a seat declares (Blaze 09:26): WORKING — on one task, checking the room itself as it goes
+/// What a seat declares (the owner 09:26): WORKING — on one task, checking the room itself as it goes
 /// (ox's "N new for you" line), so rings OFF; WAITING — done, no next action, so rings ON. A seat that
 /// declares nothing is rung (the safe failure). A status/1 keyed presence:<seat> in the seat's own room
 /// (newest per key wins) until oracle-core's /presence holds it.

@@ -1,5 +1,5 @@
 //! `ox eval <set.jsonl>`: run a frozen query set against `/search` and say, per query and in sum, whether the right
-//! observation came first and how the result reads (Noor's Round 50, 2026-10-10: "right about 80% of the time and
+//! observation came first and how the result reads (a seat's an earlier review, 2026-10-10: "right about 80% of the time and
 //! reads badly 100% of the time"). One line per case: {"q", "expect": [ids], "none": bool, "note"}. `expect` is the
 //! gold (an empty list measures only how it reads); `none` says nothing before today answers it, so the right answer
 //! is an explicit "no prior", not low-score noise. Every fix to search ships with this run before and after.

@@ -19,8 +19,7 @@ The owner reads Oracle's Bridge (the owner's inbox), not your session. Text you 
 
 **Only a decide becomes a card on the owner's Bridge today** (verified 3 Nov 2026: dotd turns asks waiting on the owner
 into cards; `none` and `read` are stored but not shown). Anything the owner must see is a decide. After sending, check
-that the card landed: the Bridge store (`~/.dot-terminal/workspace/bridge/events.sqlite`) holds an event whose
-`event_id` is `<id>#ask` within a minute. `ox brief` prints this template under NOW, so it is never looked up.
+that the card landed in the owner's reader: its own receipt for `<id>#ask`, within a minute. `ox brief` prints this template under NOW, so it is never looked up.
 
 One question per message. A choice written as a numbered list in prose, addressed to the owner, is refused by the
 store; use `ask: decide`.
@@ -33,7 +32,7 @@ ox tell "Release v0.1.0 is built and passes on all five platforms." --reply OBS-
 # anything the owner must see or answer: a decide
 ox tell "Make the repo public now?" --ask decide --option "Make it public and tag v0.1.0 today" \
   --option "Wait for the review first" --recommend 2 --why "The review is the last check before an irreversible step." \
-  --by 2d --affects "users: can install it the day it is public" --absent "emmy: has not reviewed the release" \
+  --by 2d --affects "users: can install it the day it is public" --absent "reviewer: has not reviewed the release" \
   --owed "the release receipt" --room oracle
 ```
 

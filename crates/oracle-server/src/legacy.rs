@@ -5,7 +5,7 @@
 //! `ocg_<base64url(json payload)>.<base64url(hmac-sha256(secret, that base64url))>` with
 //! `{iss, aud: "oracle-mcp", sub, scope, iat, exp, jti, handle?}`, valid 90 days. They are in
 //! every connector's keychain today. When `/mcp` starts pointing here they must keep working,
-//! or every one of those clients re-authenticates on the same morning (Blaze, 2026-09-28: "the
+//! or every one of those clients re-authenticates on the same morning (the owner, 2026-09-28: "the
 //! cutover should work with existing agents using old oracle").
 //!
 //! So, given the same signing secret (a file only this server reads), a legacy token is

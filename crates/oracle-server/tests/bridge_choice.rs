@@ -51,3 +51,31 @@ fn everything_that_is_not_a_choice_for_the_owner_passes() {
     let ask = say(&s, "rocky", "Pick?", &["to:blaze", "ask:decide"], Some(json!({"options": ["a", "b"], "recommendation": {"option": 1, "why": "w"}})), 25).unwrap();
     say(&s, "blaze", "@rocky 1) a 2) b, I choose 1", &[&format!("reply:{ask}"), "choice:1"], None, 26).unwrap();
 }
+
+/// Tick boxes (Blaze, 11 Nov 2026: "I should be able to select the list … which one should be deleted, which one should be
+/// kept"): a decide with cargo `multi: true` offers up to 12 boxes and is answered once with `picks:`.
+#[test]
+fn a_tick_box_decide_is_answered_with_picks() {
+    let s = store();
+    let boxes: Vec<String> = (1..=8).map(|n| format!("folder {n}")).collect();
+    let e = say(&s, "rocky", "What goes?", &["to:blaze", "ask:decide"], Some(json!({"options": boxes, "recommendation": {"option": 1, "why": "x"}})), 30).unwrap_err();
+    assert!(e.contains("2 to 6") && e.contains("multi"), "eight options need a tick-box decide: {e}");
+    let e = say(&s, "rocky", "What goes?", &["to:blaze", "ask:decide"], Some(json!({"options": boxes, "multi": true, "recommendation": {"option": 1, "why": "x"}})), 31).unwrap_err();
+    assert!(e.contains("recommendation.options"), "{e}");
+    for bad in [json!([2, 1]), json!([9]), json!([0])] {
+        say(&s, "rocky", "What goes?", &["to:blaze", "ask:decide"], Some(json!({"options": boxes, "multi": true, "recommendation": {"options": bad, "why": "x"}})), 32).unwrap_err();
+    }
+    let ask = say(&s, "rocky", "What goes?", &["to:blaze", "ask:decide"], Some(json!({"options": boxes, "multi": true, "recommendation": {"options": [1, 3], "why": "both come back"}})), 33).unwrap();
+    say(&s, "rocky", "Keep all?", &["to:blaze", "ask:decide"], Some(json!({"options": ["a", "b"], "multi": true, "recommendation": {"options": [], "why": "nothing is safe to drop"}})), 34).unwrap();
+    let reply = format!("reply:{ask}");
+    for (tags, why) in [(vec![reply.as_str(), "choice:1"], "tick-box"), (vec![reply.as_str(), "picks:9"], "only 8"), (vec![reply.as_str(), "picks:3,1"], "ascending"),
+        (vec![reply.as_str(), "picks:1", "picks:2"], "one tag"), (vec!["picks:1"], "points at nothing")] {
+        let e = say(&s, "blaze", "these", &tags, None, 40).unwrap_err();
+        assert!(e.contains(why), "{tags:?}: {e}");
+    }
+    let one = say(&s, "rocky", "Ship?", &["to:blaze", "ask:decide"], Some(json!({"options": ["now", "later"], "recommendation": {"option": 1, "why": "ready"}})), 41).unwrap();
+    let e = say(&s, "blaze", "both", &[&format!("reply:{one}"), "picks:1,2"], None, 42).unwrap_err();
+    assert!(e.contains("not a tick-box decide"), "{e}");
+    say(&s, "blaze", "folder 1 and folder 3", &[&reply, "picks:1,3"], None, 43).unwrap();
+    say(&s, "blaze", "none of them", &[&reply, "picks:none"], None, 44).unwrap();
+}

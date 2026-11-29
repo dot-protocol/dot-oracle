@@ -1,6 +1,6 @@
-//! The waking read (`GET /delta`, `oracle_delta`, `ox delta`; Blaze, 1 Nov 2026: food for an agent is the diff between
+//! The waking read (`GET /delta`, `oracle_delta`, `ox delta`; the owner, 1 Nov 2026: food for an agent is the diff between
 //! the world's last known state and its current state). One seat, one point in the log (its last RESUME by default),
-//! and what changed after it: the rooms it follows, the asks that involve it, Blaze's words, the machine. Counts over
+//! and what changed after it: the rooms it follows, the asks that involve it, the owner's words, the machine. Counts over
 //! seq ranges on the indexes the log already has (obs_channel_seq, obs_author_seq, tags by name), and a few head lines;
 //! never a room read whole. Nothing is stored.
 use crate::asks::AskRow;
@@ -11,8 +11,17 @@ use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
-/// The rooms whose new records are Blaze's words (the brief's WORDS: the rooms he writes in).
-pub const WORD_ROOMS: [&str; 2] = ["blaze", "cortex"];
+/// The rooms whose new records are the owner's words (the brief's WORDS): the owner's own room, named by the owner's
+/// handle in this Oracle's registry, and #cortex.
+pub fn word_rooms(s: &Store) -> Result<Vec<String>> {
+    let mut rooms: Vec<String> = s.with_conn(|c| {
+        let mut st = c.prepare_cached("SELECT DISTINCT handle FROM keys WHERE role = 'owner' AND revoked_ms IS NULL ORDER BY handle")?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    })?;
+    rooms.push("cortex".to_owned());
+    Ok(rooms)
+}
 /// A count stops here: past it the honest answer is "a lot" (the fold's PENDING_CAP).
 pub const COUNT_CAP: i64 = 1000;
 /// Head lines shown per room, and for WORDS and the seat's own records.
@@ -207,7 +216,8 @@ pub fn delta(s: &Store, who: &Principal, public: &[PublicRoom], since: &Since, s
         rooms.push(d);
     }
     let mut words = Vec::new();
-    for room in WORD_ROOMS {
+    for room in word_rooms(s)? {
+        let room = room.as_str();
         if access(s, public, who, room)?.is_none() {
             continue;
         }

@@ -23,10 +23,10 @@ mod capture;
 mod edit;
 use oracle_proto::plan;
 mod close;
-mod doorbell;
 mod eval;
 mod join;
 mod mcp;
+mod oracle_service;
 mod service;
 mod views;
 
@@ -107,7 +107,7 @@ enum Cmd {
     /// Connect an agent on this machine to this seat: writes the `oracle` skill where that agent reads skills
     /// (skills/oracle: when to search, how to tell the owner, what to write back), then adds `ox mcp` as its MCP server,
     /// through the agent's own `mcp add` where it has one (Claude Code, Codex, Gemini CLI, OpenClaw), or its config
-    /// file (Hermes, Cursor).
+    /// file (Hermes, Cursor, Claude Desktop on macOS and Windows; docs/mcp.md has each file per OS).
     Connect {
         #[arg(value_enum)]
         agent: join::Agent,
@@ -181,7 +181,7 @@ enum Cmd {
         expires: Option<String>,
         /// What you need back: none, read, reply, act, decide or review (adds ask:<x>). A question or
         /// proposal asks for a reply by itself; say `--ask act` when someone must do something,
-        /// `--ask decide` with 2 to 6 `--option`s to have one picked, `--ask review` with a `--ref`.
+        /// `--ask decide` (or `--ask act` to the owner) with 2 to 6 `--option`s to have one picked, `--ask review` with a `--ref`.
         #[arg(long)]
         ask: Option<String>,
         /// An option to pick from, for `--ask decide` (2 to 6, each up to 80 characters, distinct).
@@ -199,6 +199,17 @@ enum Cmd {
         /// Adds choice:<n>. Any reply answers an ask; this says which one you chose.
         #[arg(long)]
         choice: Option<u32>,
+        /// With --ask decide: tick boxes. The reader ticks any number of the options (2 to 12) and sends once. Say which you
+        /// would tick with --tick <n> (repeatable; leave it out when you would tick none) and --why; no --recommend.
+        #[arg(long)]
+        multi: bool,
+        /// With --multi: an option you would tick, numbered from 1 in --option order (repeatable).
+        #[arg(long = "tick")]
+        ticks: Vec<usize>,
+        /// Answers a tick-box decide: the options this reply ticks, numbers joined by commas (`1,3`), or `none`; needs --reply.
+        /// Adds picks:<…>.
+        #[arg(long)]
+        picks: Option<String>,
         /// When the ask is due: `90m`, `2h`, `3d`, or `2026-10-01[T15:30]` UTC (adds by:<unix ms>).
         #[arg(long)]
         by: Option<String>,
@@ -228,7 +239,7 @@ enum Cmd {
         valid_until: Option<String>,
     },
     /// Mark rooms read without listing them: name the rooms, or `--all` for every room (nothing named refuses).
-    #[command(hide = true)]
+    #[command(skip)]
     Ack {
         rooms: Vec<String>,
         #[arg(long)]
@@ -251,6 +262,10 @@ enum Cmd {
         /// With no room: only rooms that spoke within this span: 7d, 24h, 30m.
         #[arg(long)]
         since: Option<String>,
+        /// With no room: the rooms I may read, each with its visibility and whether I may write (`GET /rooms/mine`,
+        /// = oracle_rooms). A room I may not see is not listed, so check here before reading one.
+        #[arg(long)]
+        mine: bool,
         /// Follow the Oracle live: one line per new message as it is stored, until stopped (was `ox watch`; `ox read --follow a,b` narrows it to rooms).
         #[arg(long)]
         follow: bool,
@@ -272,13 +287,13 @@ enum Cmd {
         /// Only messages whose text starts with this (`--starts '[Message state:'`). The mark does not move.
         #[arg(long)]
         starts: Option<String>,
-        /// Only messages carrying this tag (`--tag intent:decision`, `--tag to:rocky`). The mark does not move.
+        /// Only messages carrying this tag (`--tag intent:decision`, `--tag to:alice`). The mark does not move.
         #[arg(long)]
         tag: Option<String>,
     },
     /// A room's signed State: the head of its `room-context/1` revisions (purpose, goal, current,
-    /// scope, constraints, questions, next, acceptance), resolved exactly as the AXXIS State tab does.
-    /// A seat reads its room's State before working in it; Rocky's boot reads `ox state rocky`.
+    /// scope, constraints, questions, next, acceptance), resolved the same way for every reader.
+    /// A seat reads its room's State before working in it: `ox state <its room>`.
     State {
         room: String,
         /// With --map: a message id, for where that piece of work stands (frontier, fog, done).
@@ -287,7 +302,7 @@ enum Cmd {
         #[arg(long)]
         map: bool,
         /// Write a revision: field=text (purpose goal current scope constraints questions next
-        /// acceptance; a public room also about question why outcomes latest plan take_part, docs/PUBLIC-STATE.md; a seat's own
+        /// acceptance; a public room also about question why outcomes latest plan take_part headline answer, docs/PUBLIC-STATE.md; a seat's own
         /// room also kind persona boot tools rooms rules). The current head's other fields are kept and the parents filled in.
         #[arg(long = "set")]
         sets: Vec<String>,
@@ -312,9 +327,9 @@ enum Cmd {
     Digest {
         /// The room. With none (or --all): every active room's current and next lines and its oldest open ask (was `ox hallway`).
         room: Option<String>,
-        /// Whose messages start a thread.
-        #[arg(long, default_value = "blaze,hustler")]
-        roots: String,
+        /// Whose messages start a thread, comma separated (default: the server's, its site thread_roots, else the owner).
+        #[arg(long)]
+        roots: Option<String>,
         /// The digest for a seat arriving (= oracle_room_digest_agent): goal, current, next, blocked and overdue heads,
         /// threads needing someone, the last rounds, in under 500 tokens.
         #[arg(long)]
@@ -360,7 +375,7 @@ enum Cmd {
         batch: Option<PathBuf>,
     },
     /// Your asks, read out of the messages: waiting on you, what you are waiting on, done today.
-    /// `ox asks` (yours), `ox asks --seat rocky`, `--room core`, `--state open|done`.
+    /// `ox asks` (yours), `ox asks --seat alice`, `--room core`, `--state open|done`.
     #[command(hide = true)]
     Asks {
         /// Only the asks I opened that haven't ended: answered (close them), open past 24 h, open.
@@ -377,8 +392,8 @@ enum Cmd {
         state: String,
     },
     /// The global task board, every room: `ox cards` (all open), `--mine` (I own, open), `--waiting` (review or blocked, naming me),
-    /// `--room core`, `--owner rocky`, `--status review,blocked|open|done`.
-    #[command(hide = true)]
+    /// `--room core`, `--owner alice`, `--status review,blocked|open|done`.
+    #[command(skip)]
     Cards {
         /// Cards I own that are not done.
         #[arg(long)]
@@ -442,9 +457,9 @@ enum Cmd {
         #[arg(long, value_name = "claude-code|codex|cursor")]
         hook: Option<String>,
     },
-    /// The waking read (Blaze, 1 Nov 2026: food for an agent is the diff between the world's last known state and its
-    /// current state): what changed since my last RESUME, or --since an OBS id, a time (2026-10-31T08:00, UTC) or a span
-    /// (6h, 2d): the rooms I follow, the asks that involve me, Blaze's words, the machine. The page oracle_delta prints.
+    /// The waking read (what an agent needs is the diff between the world's last known state and its current state):
+    /// what changed since my last RESUME, or --since an OBS id, a time (2026-10-31T08:00, UTC) or a span (6h, 2d): the
+    /// rooms I follow, the asks that involve me, the owner's words, the machine. The page oracle_delta prints.
     Delta {
         #[arg(long)]
         since: Option<String>,
@@ -476,7 +491,8 @@ enum Cmd {
         check: Option<PathBuf>,
     },
     /// The rule canon (docs/CANON.md): print my canon whole (grouped by kind, each rule with its sources), one --kind,
-    /// another --seat's, or --write a new version (canon/1) from a JSON file in my own room.
+    /// another --seat's, or --write a new version (canon/1) from a JSON file in my own room. Every write reads itself back
+    /// whole and prints a receipt (sha256, what changed); --rollback writes the previous version again as a new one.
     Canon {
         #[arg(long)]
         seat: Option<String>,
@@ -484,8 +500,11 @@ enum Cmd {
         kind: Option<String>,
         #[arg(long)]
         write: Option<PathBuf>,
+        /// Restore the version before the current one as a new version (the trail keeps both); never deletes
+        #[arg(long)]
+        rollback: bool,
     },
-    /// Tell the owner (docs/BRIDGE-CONTRACT.md): the one way to write to Blaze. A head of at most 40 words; --ask decide
+    /// Tell the owner (docs/BRIDGE-CONTRACT.md): the one way to write to the owner. A head of at most 40 words; --ask decide
     /// with 2 to 6 --option, --recommend <n>, --why and --by, or --ask read, or none (a result); detail in --detail
     /// page.json (doc/1 or plan/1).
     Tell {
@@ -537,6 +556,13 @@ enum Cmd {
         /// as a replaced fact and says since when (adds valid-until:<unix ms>; docs/SEARCH.md "Valid in time").
         #[arg(long)]
         valid_until: Option<String>,
+        /// A note this one replaces (repeatable): to edit a note, write the new one with the old one here. The old one stays
+        /// in the ledger and recall ranks it below this one (adds supersedes:<id>; it must be a memory note).
+        #[arg(long)]
+        supersedes: Vec<String>,
+        /// A record this note is known from (repeatable): the message where it was said or shown (adds evidence:<id>).
+        #[arg(long)]
+        evidence: Vec<String>,
     },
     /// Search everything.
     Recall {
@@ -582,7 +608,7 @@ enum Cmd {
     },
     /// Run a frozen query set (JSONL: q, expect, none) against search: per query the rank of the right observation and
     /// how the answer reads (bytes, duplicates, synthetic and noisy hits, edges, "no prior"), then hit@k, MRR and latency.
-    #[command(hide = true)]
+    #[command(skip)]
     Eval {
         set: PathBuf,
         #[arg(long, default_value_t = 10)]
@@ -612,7 +638,7 @@ enum Cmd {
         clear: Vec<String>,
     },
     /// First call for a seat that is new here: who you are, how the rooms work, which rooms exist, what to do next (= oracle_hello).
-    #[command(hide = true)]
+    #[command(skip)]
     Hello,
     /// The server: version, build commit, sizes, the room index, search latency, cross-seat mode (`GET /health`).
     Health,
@@ -629,7 +655,7 @@ enum Cmd {
         all: bool,
     },
     /// Every seat: live, idle, gone or retired; last seen, calls, last route, since the server started (`GET /presence`).
-    #[command(hide = true)]
+    #[command(skip)]
     Presence,
     /// The key registry: each seat, its role, its key(s), when added, revoked (`GET /keys`).
     Seats {
@@ -655,14 +681,17 @@ enum Cmd {
         owner_key: Option<String>,
     },
     /// Every room: how many messages, when it last spoke, newest first (`GET /channels`).
-    #[command(hide = true)]
+    #[command(skip)]
     Rooms {
         /// Only rooms that spoke within this span: 7d, 24h, 30m.
         #[arg(long)]
         since: Option<String>,
     },
+    /// The rooms I may read, with visibility and write (`GET /rooms/mine`; `ox read --mine`).
+    #[command(skip)]
+    MyRooms,
     /// A room's threads, newest activity first: root, state, replies, who took part (`GET /rooms/<room>/threads`).
-    #[command(hide = true)]
+    #[command(skip)]
     Threads {
         room: String,
         #[arg(long, default_value_t = 20)]
@@ -672,7 +701,7 @@ enum Cmd {
         before: Option<i64>,
     },
     /// State heads: mine, another owner's, or everyone's (= oracle_tasks).
-    #[command(hide = true)]
+    #[command(skip)]
     Heads {
         /// Another seat's heads.
         #[arg(long, conflicts_with = "all")]
@@ -682,7 +711,7 @@ enum Cmd {
         all: bool,
     },
     /// Which rooms say it: how often, first and last date, most first (= oracle_where).
-    #[command(hide = true)]
+    #[command(skip)]
     Where {
         #[arg(required = true)]
         words: Vec<String>,
@@ -691,7 +720,7 @@ enum Cmd {
         any: bool,
     },
     /// Can Oracle answer this, before recall (= oracle_recall answerable): yes, partial or no.
-    #[command(hide = true)]
+    #[command(skip)]
     Answerable {
         #[arg(required = true)]
         words: Vec<String>,
@@ -699,13 +728,13 @@ enum Cmd {
         room: Option<String>,
     },
     /// The words that matter across the Oracle and the Time Machine, ranked, refreshed hourly (= oracle_terms).
-    #[command(hide = true)]
+    #[command(skip)]
     Terms {
         #[arg(long, default_value_t = 100)]
         limit: i64,
     },
     /// The experiment registry, newest first: stage, room, title, result (= oracle_experiments).
-    #[command(hide = true)]
+    #[command(skip)]
     Experiments {
         #[arg(long)]
         track: Option<String>,
@@ -731,9 +760,9 @@ enum Cmd {
         /// The message you were rung about (any message in the thread works).
         #[arg(long)]
         re: Option<String>,
-        /// Whose messages start a thread in this room.
-        #[arg(long, default_value = "blaze,hustler")]
-        roots: String,
+        /// Whose messages start a thread in this room, comma separated (default: the server's, its site thread_roots, else the owner).
+        #[arg(long)]
+        roots: Option<String>,
     },
     /// A map: where a big piece of work stands. The destination, the FRONTIER (items that can be worked now), the
     /// FOG (items waiting on others, and on what), and what is DONE with the reply that resolved it. Declare items
@@ -742,7 +771,7 @@ enum Cmd {
     ///
     /// Without an id: the room's map (docs/ROOM-MAP.md) — the written map from its State and what the index
     /// computes; `ox brief` prints one line per room my State names. `--set "…"` writes it (one State revision).
-    #[command(hide = true)]
+    #[command(skip)]
     Map {
         room: String,
         /// A work map's root message; without it, the room's map.
@@ -753,8 +782,8 @@ enum Cmd {
     },
     /// What this room has said about one thing, newest first: who claimed what, in which thread, and
     /// what was later corrected. Start here before you say anything new about it:
-    /// `ox about hustler AAVE AAVEUSDT`
-    #[command(hide = true)]
+    /// `ox about ops deploy rollback`
+    #[command(skip)]
     About {
         room: String,
         /// Names for the thing, matched as whole words (give the ticker and the venue symbol).
@@ -796,11 +825,8 @@ enum Cmd {
     /// Rename a record's type address: writes retype:<id> and type:<addr> in the record's room. Only the record's own
     /// author renames it; anyone else's retype is kept as a proposal, and every one stays in the ledger.
     Retype { id: String, addr: String },
-    /// Edit a record in place (Blaze, 3 Nov 2026: the competitor map's editable-memory row; docs/EDIT.md): a new record in
-    /// the same room, of the same kind, that supersedes it; the old one is kept, read whole by id, and ranks under the new one
-    /// in recall. A seat edits its own records; the owner edits any. The new text is --text, --file, or $EDITOR on the old.
-    /// Capture a coding agent's session as memories (docs/CAPTURE.md; the competitor map's agent-adapters and session-extraction
-    /// rows, 4 Nov 2026). `--hook <agent>` is what an agent's hook runs: it spools the session and returns at once. `--drain`
+    /// Capture a coding agent's session as memories (docs/CAPTURE.md).
+    /// `--hook <agent>` is what an agent's hook runs: it spools the session and returns at once. `--drain`
     /// reads each spooled transcript from where the last capture stopped, asks the Oracle's /extract for the decisions,
     /// lessons, preferences and commitments in it, and signs each as this seat's memory. `--file` captures one transcript by
     /// hand; `--dry-run` prints what would be kept and writes nothing.
@@ -820,8 +846,8 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Reflect (docs/REFLECT.md): an Oracle has one reflector, not one per agent (Blaze, 4 Nov 2026: 'there should only be
-    /// one, Pythia, which would be doing it for all of oracle'). Every seat's memories in each room that came since the last
+    /// Reflect (docs/REFLECT.md): an Oracle has one reflector seat, not one per agent, doing it for the whole Oracle.
+    /// Every seat's memories in each room that came since the last
     /// reflection, oldest first, go to the Oracle's /reflect with the reflector's current observations. Each observation that
     /// comes back is signed as the reflector's memory in that same room (`reflection`, `observation:<subject>`, a `ref:` for
     /// each memory it rests on); one that refines an earlier observation supersedes it, and the earlier one is kept. Run it
@@ -843,6 +869,9 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Edit a record in place (docs/EDIT.md): a new record in the same room, of the same kind, that supersedes it; the
+    /// old one is kept, read whole by id, and ranks under the new one in recall. A seat edits its own records; the owner
+    /// edits any. The new text is --text, --file, or $EDITOR on the old.
     Edit {
         id: String,
         /// The new text.
@@ -855,8 +884,7 @@ enum Cmd {
         #[arg(long)]
         why: Option<String>,
     },
-    /// One subject's state, read from the record instead of remembered (Blaze, 2026-09-30: "nothing should be
-    /// guessed"): who holds it now, in what state, and every revision by every seat, oldest first — who created it,
+    /// One subject's state, read from the record instead of remembered (nothing is guessed): who holds it now, in what state, and every revision by every seat, oldest first — who created it,
     /// who moved it, who closed it and why. `ox head policy.p1`
     Head {
         /// The subject. With none: my heads, `--owner s`'s, or everyone's with `--all` (was `ox heads`).
@@ -882,9 +910,9 @@ enum Cmd {
     },
     /// Put a task on a room's board, or move one that is there. One invocation posts ONE signed
     /// `room-task-event/1` message (a status, not speech) whose moves carry the `room-task/1` revisions:
-    /// `ox card hustler q3-kernel-read in_progress "Kernel reads oracle-core" --summary … --acceptance …`
-    /// A card already on the board keeps what you leave out: `ox card hustler q3-kernel-read review --handoff …`.
-    /// Many cards at once, still one message: `ox card hustler --batch moves.json` (or `-` for stdin),
+    /// `ox card ops q3-kernel-read in_progress "Kernel reads oracle-core" --summary … --acceptance …`
+    /// A card already on the board keeps what you leave out: `ox card ops q3-kernel-read review --handoff …`.
+    /// Many cards at once, still one message: `ox card ops --batch moves.json` (or `-` for stdin),
     /// a JSON array of {id, status, title?, summary?, acceptance?, evidence?, handoff?, unblock?, owner?, …}.
     Card {
         /// The room. With none: the board, every room (was `ox cards`): --mine, --waiting, --owner, --state, --limit.
@@ -933,7 +961,7 @@ enum Cmd {
         evidence: Vec<String>,
         #[arg(long = "depends")]
         depends: Vec<String>,
-        /// The other rooms this card touches (`--rooms axxis,hustler`): it stays on this board and is
+        /// The other rooms this card touches (`--rooms web,ops`): it stays on this board and is
         /// counted on theirs. Defaults to the card's; `--rooms ''` clears it.
         #[arg(long, value_delimiter = ',')]
         rooms: Option<Vec<String>>,
@@ -948,7 +976,7 @@ enum Cmd {
         #[arg(long = "ref")]
         link: Option<String>,
     },
-    /// Update a message's state without a new message: `ox annotate hustler OBS-… --set intent=decision
+    /// Update a message's state without a new message: `ox annotate ops OBS-… --set intent=decision
     /// --set ask=act --set item:R1=requirement --why "the words that decided it"`. The room folds it
     /// onto the message (the author's own tags win, a person beats a model, newest wins).
     Annotate {
@@ -966,7 +994,7 @@ enum Cmd {
         #[arg(long)]
         cargo: Option<String>,
     },
-    /// Move an item: `ox move hustler OBS-… R2=built --note "…"` (= ox annotate … --set item:R2=built).
+    /// Move an item: `ox move ops OBS-… R2=built --note "…"` (= ox annotate … --set item:R2=built).
     /// To decline or drop the whole message: `ox react <room> <id> no --why …`.
     #[command(hide = true)]
     Move {
@@ -977,9 +1005,9 @@ enum Cmd {
         #[arg(long)]
         note: String,
     },
-    /// Claim an item of a message: `ox claim hustler OBS-… Q2 --note "…"`. A reply tagged owner:Q2=<you> (or --seat
+    /// Claim an item of a message: `ox claim ops OBS-… Q2 --note "…"`. A reply tagged owner:Q2=<you> (or --seat
     /// for another seat); the room's State tab shows the newest claim as the item's WHO.
-    #[command(hide = true)]
+    #[command(skip)]
     Claim {
         room: String,
         id: String,
@@ -991,9 +1019,9 @@ enum Cmd {
         #[arg(long)]
         note: String,
     },
-    /// Vote on an item: `ox vote hustler OBS-… Q1=for --note "why"` (for, against or abstain). A reply tagged
+    /// Vote on an item: `ox vote ops OBS-… Q1=for --note "why"` (for, against or abstain). A reply tagged
     /// vote:Q1=for; a seat's newest vote counts, and the reply's words are the reason.
-    #[command(hide = true)]
+    #[command(skip)]
     Vote {
         room: String,
         id: String,
@@ -1002,7 +1030,7 @@ enum Cmd {
         #[arg(long)]
         note: String,
     },
-    /// Archive a thread out of the view: `ox archive hustler OBS-…` (the room's Archive button).
+    /// Archive a thread out of the view: `ox archive ops OBS-…` (the room's Archive button).
     Archive {
         room: String,
         id: String,
@@ -1010,7 +1038,7 @@ enum Cmd {
         note: Option<String>,
     },
     /// WORKING: you are on one task and check the room yourself as you go (ox ends every call with
-    /// "N new for you"), so the doorbell stops ringing you. On a card: `ox working q3 --room hustler`
+    /// "N new for you"), so the doorbell stops ringing you. On a card: `ox working q3 --room ops`
     /// (= ox take: the card moves to in_progress with you as owner); free text: `ox working "the
     /// ledger replay"`. Still rung for your card, a decider's ✓/✕ on your work, and an ask:act to you.
     Working {
@@ -1020,7 +1048,7 @@ enum Cmd {
         room: Option<String>,
     },
     /// WAITING: you sent your done, you have no next action — rings back ON:
-    /// `ox waiting "Blaze's go on the deploy"`.
+    /// `ox waiting "the owner's go on the deploy"`.
     Waiting {
         what: Option<String>,
     },
@@ -1031,7 +1059,7 @@ enum Cmd {
         why: Option<String>,
     },
     /// Take a card: it moves to in_progress with you as owner, and you are WORKING on it from now
-    /// (rings off). `ox take hustler q3`
+    /// (rings off). `ox take ops q3`
     #[command(hide = true)]
     Take {
         room: String,
@@ -1041,7 +1069,7 @@ enum Cmd {
     },
     /// Finish the card you took: it moves to done (with proof and a handoff) and you are WAITING
     /// again (rings on).
-    /// `ox done hustler q3 --evidence <sha|OBS> --handoff "what changed · how to test · the gotcha"`
+    /// `ox done ops q3 --evidence <sha|OBS> --handoff "what changed · how to test · the gotcha"`
     #[command(hide = true)]
     Done {
         room: String,
@@ -1052,12 +1080,12 @@ enum Cmd {
         handoff: String,
     },
     /// The hallway: every active room's State current and next lines and its oldest open ask, one read.
-    #[command(hide = true)]
+    #[command(skip)]
     Hallway {
         #[arg(long, default_value_t = 14)]
         days: i64,
     },
-    /// Files: bytes whose sha256 is their id, in a room (Round 68: "everything should happen through Oracle").
+    /// Files: bytes whose sha256 is their id, in a room, so a file is shared through Oracle like a message.
     /// `ox file put <room> <path> [--name n] [--type image/png]` → sha256:<hex>; `ox file get <id> [--out path]` (stdout
     /// when no --out); `ox file meta <id>` (size, type, rooms, the messages citing it); `ox file list <room>`. A message
     /// cites a file with the tag `file:<hex>`.
@@ -1080,7 +1108,7 @@ enum Cmd {
         view: String,
         #[arg(long)]
         min: Option<i64>,
-        /// cortex: approved (Blaze's verdict, the default) or all (drafts too)
+        /// cortex: approved (the owner's verdict, the default) or all (drafts too)
         #[arg(long)]
         marks: Option<String>,
         /// seo: how many ranked words (default 120, at most 500)
@@ -1092,7 +1120,7 @@ enum Cmd {
     /// `ox cortex status <room> <cid> <verified|refuted|open> [--why …]`, `ox cortex list [--room …] [--status …] [--cid …]`.
     /// The widened cortex (docs/CORTEX.md): `ox cortex nodes [--room …] [--type question|entity|concept] [--q …]`,
     /// `ox cortex node <nid>`, `ox cortex marks [--room …] [--source <message>]`.
-    /// Mark the exact words of an observation as a Brain-cases mark held for Blaze's approval (docs/CORTEX.md): `ox mark OBS-… --quote "…"
+    /// Mark the exact words of an observation as a Brain-cases mark held for the owner's approval (docs/CORTEX.md): `ox mark OBS-… --quote "…"
     /// --label Vision --note "why, then and now" --link about:OBS-… --link refines:m1830`. One label of the fourteen tests, at least one
     /// lineage link found with ox recall. Written to #brain. Never personal history, tool picks or one-session logistics.
     Mark {
@@ -1111,7 +1139,7 @@ enum Cmd {
         #[arg(long = "link", required = true)]
         links: Vec<String>,
     },
-    /// Blaze's answer on a mark or node: `ox verdict OBS-… approve|reject|note [--text …]`; approve lets it into the Cortex.
+    /// The owner's answer on a mark or node: `ox verdict OBS-… approve|reject|note [--text …]`; approve lets it into the Cortex.
     Verdict {
         target: String,
         verdict: String,
@@ -1120,7 +1148,7 @@ enum Cmd {
     },
     /// Brain cases through the cortex (docs/BRAIN-CASES.md, for allowed seats): `ox case list [--which drafted]`, `ox case read 146`,
     /// `ox case draft --case <prompt uuid> [--msg <reply uuid>] --quote "…" --label Vision --intent "…" --frame "…" --state "…"
-    /// --method "…" --lineage "…" --link part-of:m1875 [--supersedes m1910] [--about "hub"]`. Approval is Blaze's, in his page.
+    /// --method "…" --lineage "…" --link part-of:m1875 [--supersedes m1910] [--about "hub"]`. Approval is the owner's.
     Case {
         /// list | read | draft
         op: String,
@@ -1137,6 +1165,9 @@ enum Cmd {
         quote: Option<String>,
         #[arg(long, default_value_t = 1)]
         nth: u64,
+        /// with read: leave out every mark, verdict and drafter's note
+        #[arg(long)]
+        blind: bool,
         #[arg(long = "label")]
         labels: Vec<String>,
         #[arg(long)]
@@ -1188,14 +1219,14 @@ enum Cmd {
         /// nodes: titles and aliases containing this
         #[arg(long)]
         q: Option<String>,
-        /// marks: only those with no verdict yet (waiting for Blaze)
+        /// marks: only those with no verdict yet (waiting for the owner)
         #[arg(long)]
         pending: bool,
-        /// nodes: every node, drafts included, each with its approval class (default: the Cortex, what Blaze approved)
+        /// nodes: every node, drafts included, each with its approval class (default: the Cortex, what the owner approved)
         #[arg(long)]
         all: bool,
     },
-    /// Mark a message or a card: `ox react hustler OBS-… go` — 👁 seen · ✓ go · ♥ like · ✕ no
+    /// Mark a message or a card: `ox react ops OBS-… go` — 👁 seen · ✓ go · ♥ like · ✕ no
     /// (`--why` says why). A decider's go or no rings the author; an agent's no rings the decider.
     /// An agent's seen is its read mark: `ox seen <id>`.
     React {
@@ -1219,7 +1250,7 @@ enum Cmd {
         until: Option<String>,
     },
     /// A machine-readable progress update (`status/1`): live stage, n of total, since when.
-    /// `ox status hustler "replaying fills" --stage replay --task q3-ledger --n 3 --of 7`
+    /// `ox status ops "replaying fills" --stage replay --task q3-ledger --n 3 --of 7`
     /// The newest status with the same key replaces the older one in the room's view.
     Status {
         room: String,
@@ -1303,10 +1334,6 @@ enum Cmd {
     },
     /// Serve this seat to an MCP client (Claude Code, Codex, Cursor, …) over stdio.
     Mcp,
-    /// One doorbell look for the Claude Code session in this environment (`ox mcp` runs it every 15 s as its own
-    /// process, so an updated ox takes effect on the next look, with no MCP reconnect).
-    #[command(hide = true)]
-    DoorbellTick,
     /// Run the Oracle service for this machine: holds the seats' keys and outboxes, retries queued
     /// writes, keeps the Oracle clock, and answers local clients on a Unix socket (`oracle-local/1`).
     Serve {
@@ -1324,7 +1351,7 @@ enum Cmd {
     /// dot-ledger-tip/1 line per spend in #dot-ledger, written as this seat; on read, a tip is trusted
     /// only after its stored envelope verifies under this seat's own key. Exit 0 only with a verified
     /// answer or a durable write; anything else is non-zero, and a journal then releases no new spend.
-    #[command(hide = true)]
+    #[command(skip)]
     Anchor {
         #[command(subcommand)]
         op: AnchorOp,
@@ -1332,7 +1359,7 @@ enum Cmd {
     /// Sign one DOT authority Request v1 (dot-terminal crates/authority) as this seat, for a DOT broker to verify
     /// against an owner's grant (the Iris grant contract). Only that message type, decoded and re-encoded, never
     /// arbitrary bytes. Prints {"subject":"<public key hex>","signature":"<hex>"}.
-    #[command(hide = true)]
+    #[command(skip)]
     Authority {
         #[command(subcommand)]
         op: AuthorityOp,
@@ -1582,8 +1609,11 @@ impl Ox {
         if let Some(v) = self.ask_service_within(json!({"op": "get", "path": path}), budget) {
             return service::value(v?, "value");
         }
-        let agent = ureq::AgentBuilder::new().timeout_connect(budget.min(Duration::from_secs(5))).timeout(budget).build();
-        match Self::call_with(&agent, &self.cfg.token, self.json, self.base(), "GET", path, None) {
+        // The process's pooled agent, with the budget as this request's own deadline: the read rides the connection the
+        // command's request just opened. An agent of its own per read paid TCP and TLS again for both footer reads (Netops,
+        // 15 Nov 2026: from the Mac through Cloudflare the footer was 2.9 s p50 and fitted its 2 s budget 4 times in 20;
+        // on one connection 1.2 s and 15 in 20). "os error 35" was that deadline running out inside the TLS handshake.
+        match Self::call_with(&Self::agent(), Some(budget), &self.cfg.token, self.json, self.base(), "GET", path, None) {
             Sent::Ok(v) => Ok(v),
             Sent::Refused(c, d) => bail!("server refused ({c}): {d}"),
             Sent::Unreachable(e) => bail!("no answer within the footer budget ({e})"),
@@ -1648,16 +1678,21 @@ impl Ox {
     }
 
     fn call_at(&self, base: &str, method: &str, path: &str, body: Option<&Value>) -> Sent {
-        Self::call_with(&Self::agent(), &self.cfg.token, self.json, base, method, path, body)
+        Self::call_with(&Self::agent(), None, &self.cfg.token, self.json, base, method, path, body)
     }
 
-    /// One HTTP call with the given agent (its deadline is the agent's): the shared transport for `call_at` and
-    /// for an advisory read on its own budget.
-    fn call_with(agent: &ureq::Agent, token: &str, json: bool, base: &str, method: &str, path: &str, body: Option<&Value>) -> Sent {
+    /// One HTTP call with the given agent, its deadline the agent's or `deadline` when given: the shared transport for
+    /// `call_at` and for an advisory read on its own budget.
+    #[allow(clippy::too_many_arguments)]
+    fn call_with(agent: &ureq::Agent, deadline: Option<Duration>, token: &str, json: bool, base: &str, method: &str, path: &str, body: Option<&Value>) -> Sent {
         let url = format!("{}{}", base.trim_end_matches('/'), path);
         let req = agent
             .request(method, &url)
             .set("Authorization", &format!("Bearer {token}"));
+        let req = match deadline {
+            Some(d) => req.timeout(d),
+            None => req,
+        };
         // Presence from reads (oracle-core): a program's read, and the fold's count, move no cursor.
         let req = if board::peek(json) || path.starts_with("/fold") { req.set("X-Ox-Peek", "1") } else { req };
         let res = match body {
@@ -1689,7 +1724,13 @@ impl Ox {
                 Ok(r) => {
                     let t = r.content_type().to_string();
                     let mut buf = Vec::new();
-                    std::io::Read::read_to_end(&mut std::io::Read::take(r.into_reader(), 64 * 1024 * 1024), &mut buf)?;
+                    // a file is at most 256 MiB on the server; read one byte past the cap so a longer answer is refused,
+                    // never cut short without a word
+                    const CAP: u64 = 256 * 1024 * 1024 + 1024 * 1024;
+                    std::io::Read::read_to_end(&mut std::io::Read::take(r.into_reader(), CAP + 1), &mut buf)?;
+                    if buf.len() as u64 > CAP {
+                        bail!("the answer is over {} MiB; nothing was written", CAP / (1024 * 1024));
+                    }
                     return Ok((buf, t));
                 }
                 Err(ureq::Error::Status(code, r)) => bail!("server refused ({code}): {}", refusal_detail(&r.into_string().unwrap_or_default())),
@@ -2110,7 +2151,7 @@ impl Ox {
         Ok(vec![format!("dot:{dot_id}"), format!("file:{sha}")])
     }
 
-    /// A v5 dot's predecessor claim against the stored record (docs/MICRODOT.md §7; Emmy).
+    /// A v5 dot's predecessor claim against the stored record (docs/MICRODOT.md §7; a seat).
     /// For `prevkind` 2: the record's own envelope `prev`, read from the author's
     /// chain (`GET /chain/{author}?after=seq-1&limit=1`), must equal the dot's `prev`; the chain's key for the record
     /// must be the dot's `who`; and that `prev` must be the link of the record before it in the chain (`link_of` its
@@ -2579,7 +2620,7 @@ fn item_text(ox: &Ox, from: &str, k: &str, cache: &mut std::collections::HashMap
         .unwrap_or_default()
 }
 
-/// The root's items as an agent must see them before answering (Blaze, 2026-10-01: 23 replies answered his message
+/// The root's items as an agent must see them before answering (the owner, 2026-10-01: 23 replies answered his message
 /// and not one row of its State moved, because nobody was shown the rows): key, kind, state, owner, words, and the
 /// flags that move one.
 fn items_block(ox: &Ox, t: &Value, root_id: &str) -> String {
@@ -2745,6 +2786,14 @@ fn guess_type(path: &str) -> &'static str {
         Some("py") => "text/x-python",
         Some("rs") => "text/x-rust",
         Some("dot") => "application/x-dot",
+        // Films and voices play where their record shows (the owner, 7 Nov 2026), so they keep their media type.
+        Some("mp4") | Some("m4v") => "video/mp4",
+        Some("webm") => "video/webm",
+        Some("mov") => "video/quicktime",
+        Some("m4a") => "audio/mp4",
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        Some("ogg") | Some("oga") => "audio/ogg",
         _ => "application/octet-stream",
     }
 }
@@ -3171,12 +3220,16 @@ pub fn old_name_of(verb: &str) -> Option<&'static str> {
         "watch" => "read --follow [a,b]",
         "anchor" => "dot anchor",
         "authority" => "dot authority",
+        "my-rooms" => "read --mine",
+        "answerable" => "recall <words> --answerable",
         _ => return None,
     })
 }
 
-/// The last day an old name answers.
-pub const OLD_NAMES_UNTIL: &str = "2026-10-28";
+/// The old names that still parse, each because something live calls it (15 Nov 2026): dotd runs `ox asks` and
+/// `ox watch` (dot-kernel crates/dotd/src/bridge_oracle.rs), seat BOOT files teach `ox take`, `ox idle` and `ox done`,
+/// and `ox move` is the only item move that checks the state. Every other old name is refused with its new form.
+pub const STILL_PARSED: [&str; 6] = ["asks", "watch", "idle", "take", "done", "move"];
 
 /// The new forms run the arms of the verbs they folded: the same code, the same output. A parsed `Cmd` comes out
 /// as the `Cmd` to dispatch.
@@ -3186,6 +3239,8 @@ fn fold(cmd: Cmd) -> Result<Cmd> {
         Cmd::Brief { hello: true, .. } => Cmd::Hello,
         Cmd::Inbox { asks: true, mine, seat, room, state, .. } => Cmd::Asks { mine, seat, room, state },
         Cmd::Read { follow: true, room, .. } => Cmd::Watch { room: room.unwrap_or_default() },
+        Cmd::Read { room: None, mine: true, .. } => Cmd::MyRooms,
+        Cmd::Read { room: Some(_), mine: true, .. } => bail!("--mine lists rooms: drop the room"),
         Cmd::Read { room: None, since, .. } => Cmd::Rooms { since },
         Cmd::Digest { threads: true, room: Some(room), limit, before, .. } => Cmd::Threads { room, limit, before },
         Cmd::Digest { all: true, days, .. } | Cmd::Digest { room: None, days, .. } => Cmd::Hallway { days },
@@ -3203,6 +3258,9 @@ fn fold(cmd: Cmd) -> Result<Cmd> {
         Cmd::Head { subject: None, exp: true, track, stage, q, limit, .. } => Cmd::Experiments { track, stage, q, limit: if limit == 50 { 60 } else { limit } },
         Cmd::Head { subject: None, owner, all, .. } => Cmd::Heads { owner, all },
         Cmd::Card { room: None, mine, waiting, owner, state, limit, .. } => Cmd::Cards { mine, waiting, room: None, owner, status: state, limit },
+        Cmd::Card { room: Some(room), id: None, status: None, batch: None, mine, waiting, owner, state, limit, .. } => {
+            Cmd::Cards { mine, waiting, room: Some(room), owner, status: state, limit }
+        }
         Cmd::Card { room: Some(room), id: Some(card), status: Some(st), summary, .. } if st == "take" => Cmd::Take { room, card, note: summary },
         Cmd::Card { room: Some(room), id: Some(card), status: Some(st), evidence, handoff: Some(handoff), .. } if st == "done" => Cmd::Done { room, card, evidence, handoff },
         Cmd::React { room, id, kind, item, note, seat, .. } if kind == "claim" => Cmd::Claim {
@@ -3233,13 +3291,18 @@ fn words_of(query: Option<String>) -> Vec<String> {
 }
 
 fn run() -> Result<()> {
+    if let Some(old) = std::env::args().nth(1).filter(|v| !STILL_PARSED.contains(&v.as_str())) {
+        if let Some(now) = old_name_of(&old) {
+            bail!("ox {old} was removed: use ox {now}");
+        }
+    }
     run_cli(Cli::parse())
 }
 
 /// The whole command, from a parsed command line (tests drive `ox say` through here with a stalled footer).
 fn run_cli(mut cli: Cli) -> Result<()> {
     if let Some((old, now)) = std::env::args().nth(1).and_then(|v| old_name_of(&v).map(|n| (v, n))) {
-        eprintln!("ox {old} is now ox {now} (until {OLD_NAMES_UNTIL})");
+        eprintln!("ox {old} is now ox {now}");
     }
     cli.cmd = fold(cli.cmd)?;
     if let Cmd::Manual { topic, check } = &cli.cmd {
@@ -3357,6 +3420,9 @@ fn run_cli(mut cli: Cli) -> Result<()> {
                 recommend: None,
                 why: None,
                 choice: None,
+                multi: false,
+                ticks: Vec::new(),
+                picks: None,
                 by,
                 refs,
                 needs: vec![], verify: None, facets: vec![], items: vec![],
@@ -3481,6 +3547,14 @@ fn run_cli(mut cli: Cli) -> Result<()> {
                 print!("{}", views::key_events_text(&v, now_ms()));
             } else {
                 print!("{}", views::seats_text(&v, now_ms()));
+            }
+        }
+        Cmd::MyRooms => {
+            let v = ox.get("/rooms/mine")?;
+            if ox.json {
+                println!("{v}");
+            } else {
+                print!("{}", oracle_mcp::rooms_render(&v));
             }
         }
         Cmd::Rooms { since } => {
@@ -3634,7 +3708,7 @@ fn run_cli(mut cli: Cli) -> Result<()> {
                         );
                     }
                 }
-                // The root is the question being answered: never clipped (Blaze, 2026-09-28: "why is the text cutting
+                // The root is the question being answered: never clipped (the owner, 2026-09-28: "why is the text cutting
                 // off" — a 600-char cut hid the last three questions of his message from every agent reading the thread).
                 out += &line(root, "  root   ", usize::MAX);
                 let replies: Vec<&Value> = t["replies"].as_array().into_iter().flatten().collect();
@@ -3667,9 +3741,9 @@ fn run_cli(mut cli: Cli) -> Result<()> {
                 );
             }
             let d = ox.get(&format!(
-                "/threads?view=digest&channel={}&roots={}",
+                "/threads?view=digest&channel={}{}",
                 urlencode(&room),
-                urlencode(&roots)
+                oracle_mcp::roots_param(roots.as_deref())
             ))?;
             out += &format!(
                 "ROOM     {}\n",
@@ -4083,7 +4157,7 @@ fn run_cli(mut cli: Cli) -> Result<()> {
             let content = oracle_mcp::marks::content_of(&found).ok_or_else(|| anyhow!("{observation}: no such observation, or not readable by this seat"))?;
             let m = oracle_mcp::marks::mark_message(&observation, &content, &quote, nth, &labels, &intents, note.as_deref(), &links, None)?;
             let v = ox.write(Kind::Say, oracle_mcp::marks::ROOM, &m.face, Some(m.cargo.to_string()), m.tags)?;
-            print_written(&ox, &v, &format!("mark chars {}..{} of {observation}, held for Blaze's verdict", m.start, m.end));
+            print_written(&ox, &v, &format!("mark chars {}..{} of {observation}, held for the owner's verdict", m.start, m.end));
             let id = v["id"].as_str().unwrap_or("?").to_owned();
             for (kind, to) in &m.links {
                 let (face, cargo, tags) = oracle_mcp::marks::link_message(&id, kind, to);
@@ -4096,8 +4170,8 @@ fn run_cli(mut cli: Cli) -> Result<()> {
             let v = ox.write(Kind::Say, oracle_mcp::marks::ROOM, &face, Some(cargo.to_string()), tags)?;
             print_written(&ox, &v, &format!("verdict {verdict} on {target}"));
         }
-        Cmd::Case { op, args, which, limit, case, msg, quote, nth, labels, intent, frame, state, method, lineage, links, supersedes, about, entities, intents, project } => {
-            let a = json!({"which": which, "limit": limit, "n": args.first(), "case": case, "msg": msg, "quote": quote, "nth": nth, "labels": labels,
+        Cmd::Case { op, args, which, limit, case, msg, quote, nth, blind, labels, intent, frame, state, method, lineage, links, supersedes, about, entities, intents, project } => {
+            let a = json!({"which": which, "limit": limit, "n": args.first(), "blind": blind, "case": case, "msg": msg, "quote": quote, "nth": nth, "labels": labels,
                            "intent": intent, "frame": frame, "state": state, "method": method, "lineage": lineage, "links": links, "supersedes": supersedes,
                            "about": about, "entities": entities, "intents": intents, "project": project});
             let (op, v) = match op.as_str() {
@@ -4231,6 +4305,9 @@ fn run_cli(mut cli: Cli) -> Result<()> {
             recommend,
             why,
             choice,
+            multi,
+            ticks,
+            picks,
             by,
             refs,
             needs,
@@ -4253,7 +4330,7 @@ fn run_cli(mut cli: Cli) -> Result<()> {
                 }
                 None => None,
             };
-            // Typed needs and verify ride in cargo (Emmy, 2026-09-22): machine fields, not prose.
+            // Typed needs and verify ride in cargo (a seat, 2026-09-22): machine fields, not prose.
             if !needs.is_empty() || verify.is_some() {
                 let c = cargo.get_or_insert_with(|| serde_json::json!({}));
                 let obj = c
@@ -4287,7 +4364,7 @@ fn run_cli(mut cli: Cli) -> Result<()> {
             }
             // Options ride in cargo (signed with the message); they belong to a decide-ask and nothing else.
             if !options.is_empty() {
-                anyhow::ensure!(ask.as_deref() == Some("decide"), "--option is for --ask decide");
+                anyhow::ensure!(matches!(ask.as_deref(), Some("decide" | "act")), "--option is for --ask decide, or --ask act to the owner");
                 let c = cargo.get_or_insert_with(|| serde_json::json!({}));
                 let obj = c.as_object_mut().context("--option needs a JSON object cargo")?;
                 anyhow::ensure!(!obj.contains_key("options"), "--cargo already has options; use --option or the cargo, not both");
@@ -4295,16 +4372,21 @@ fn run_cli(mut cli: Cli) -> Result<()> {
             }
             if ask.as_deref() == Some("decide") {
                 anyhow::ensure!(
-                    (2..=6).contains(&options.len()) || cargo.as_ref().is_some_and(|c| c.get("options").is_some()),
-                    "--ask decide needs 2 to 6 --option labels"
+                    (2..=if multi { 12 } else { 6 }).contains(&options.len()) || cargo.as_ref().is_some_and(|c| c.get("options").is_some()),
+                    "--ask decide needs 2 to 6 --option labels (2 to 12 with --multi)"
                 );
             }
+            anyhow::ensure!(!multi || ask.as_deref() == Some("decide"), "--multi is for --ask decide");
+            anyhow::ensure!(multi || ticks.is_empty(), "--tick is for --ask decide --multi");
             // The asker's pick (docs/BRIDGE-CONTRACT.md): one verb for every message, so a decide from any room carries what the
             // Bridge needs to show it whole; Oracle refuses a decide without it.
             let mut text = text;
             if ask.as_deref() == Some("decide") {
                 let c = cargo.get_or_insert_with(|| json!({}));
-                let words = if c.get("recommendation").is_none() {
+                let words = if multi && c.get("recommendation").is_none() {
+                    anyhow::ensure!(recommend.is_none(), "--multi takes --tick <n> (the boxes you would tick), not --recommend");
+                    oracle_mcp::add_ticks(c, &ticks, why.as_deref().unwrap_or(""))?
+                } else if c.get("recommendation").is_none() {
                     let n = recommend.context("--ask decide needs --recommend <n>: the option you would pick, numbered from 1")?;
                     oracle_mcp::add_recommendation(c, n, why.as_deref().unwrap_or(""))?
                 } else {
@@ -4318,12 +4400,14 @@ fn run_cli(mut cli: Cli) -> Result<()> {
             if let Some(n) = choice {
                 anyhow::ensure!(reply.is_some(), "--choice {n} picks an option of the message you reply to: add --reply <id>");
             }
+            anyhow::ensure!(picks.is_none() || reply.is_some(), "--picks ticks options of the message you reply to: add --reply <id>");
+            let picks_tag = picks.as_deref().map(oracle_mcp::picks_tag).transpose()?;
             let cargo = cargo.map(|c| c.to_string());
             let by_ms = match by {
-                Some(b) => Some(oracle_mcp::parse_by(&b)?),
+                Some(b) => Some(oracle_mcp::parse_deadline(&b)?),
                 None => None,
             };
-            // A record's code names it alone (Blaze, 31 Oct 2026); the signed tag always carries the full id.
+            // A record's code names it alone (the owner, 31 Oct 2026); the signed tag always carries the full id.
             let reply = reply.map(|id| ox.full_id(&id)).transpose()?;
             let closes = closes.map(|id| ox.full_id(&id)).transpose()?;
             let supersedes = supersedes.map(|id| ox.full_id(&id)).transpose()?;
@@ -4346,6 +4430,7 @@ fn run_cli(mut cli: Cli) -> Result<()> {
             }
             tags.extend(ask.map(|a| format!("ask:{a}")));
             tags.extend(choice.map(|n| format!("choice:{n}")));
+            tags.extend(picks_tag);
             tags.extend(by_ms.map(|b| format!("by:{b}")));
             tags.extend(valid_until.as_deref().map(valid_until_tag).transpose()?);
             tags.extend(refs.into_iter().map(|r| format!("ref:{r}")));
@@ -4546,9 +4631,9 @@ fn run_cli(mut cli: Cli) -> Result<()> {
         Cmd::Digest { room, roots, .. } => {
             let room = room.unwrap_or_default();
             let d = ox.get(&format!(
-                "/threads?view=digest&channel={}&roots={}",
+                "/threads?view=digest&channel={}{}",
                 urlencode(&room),
-                urlencode(&roots)
+                oracle_mcp::roots_param(roots.as_deref())
             ))?;
             if ox.json {
                 println!("{d}");
@@ -4783,12 +4868,13 @@ fn run_cli(mut cli: Cli) -> Result<()> {
                     // The verified persona travels inside the head: a later change to the source shows as STALE, never as new text.
                     h["persona_sha256"] = json!(oracle_proto::sha_hex(text.as_bytes()));
                     h["persona_text"] = json!(text);
-                    // Each cited source is checked now and labelled: owner-signed (Blaze, verified), quoted by me, or by another seat.
-                    let owner = "blaze";
+                    // Each cited source is checked now and labelled: owner-signed (the registry's owner, verified), quoted by me,
+                    // or by another seat.
+                    let owner = oracle_mcp::owner_handle(&ox)?;
                     let classify = |id: &str| -> Result<Value> {
                         let r = ox.get(&format!("/search?id={}", urlencode(id)))?;
                         let by = match (r["author"].as_str(), r["envelope"].as_i64()) {
-                            (Some(a), Some(2)) if a == owner => "owner".to_string(),
+                            (Some(a), Some(2)) if a == owner.as_str() => "owner".to_string(),
                             (Some(a), _) if a == me => "self".to_string(),
                             (Some(a), _) => a.to_string(),
                             _ => bail!("cited source {id} could not be read"),
@@ -4884,33 +4970,74 @@ fn run_cli(mut cli: Cli) -> Result<()> {
             }
             chain_report(&oracle_proto::check_chain(&recs), ox.json)?;
         }
-        Cmd::Canon { seat, kind, write } => {
+        Cmd::Canon { seat, kind, write, rollback } => {
             let me = ox.cfg.handle.clone();
             if let Some(k) = kind.as_deref() {
                 if !oracle_mcp::CANON_KINDS.contains(&k) { bail!("--kind must be one of {}", oracle_mcp::CANON_KINDS.join(", ")); }
             }
-            match write {
-                Some(path) => {
-                    let mut c: Value = serde_json::from_str(&std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?)
-                        .with_context(|| format!("{} is not JSON", path.display()))?;
-                    c["schema"] = json!("canon/1");
-                    let prev = oracle_mcp::last_canon(&ox, &me).filter(|p| p["canon"].is_object());
-                    c["version"] = json!(prev.as_ref().and_then(|p| p["canon"]["version"].as_i64()).unwrap_or(0) + 1);
-                    let problems = oracle_mcp::canon_problems(&c);
-                    if !problems.is_empty() { bail!("not a canon: {}", problems.join("; ")); }
-                    // Every cited record must exist: a canon never points at nothing.
-                    let missing: Vec<String> = oracle_mcp::canon_cited_ids(&c).into_iter()
-                        .filter(|id| ox.get(&format!("/search?id={}", urlencode(id))).ok().is_none_or(|r| r["id"].as_str() != Some(id.as_str())))
-                        .collect();
-                    if !missing.is_empty() { bail!("not a canon: {} cited ids do not resolve: {}", missing.len(), missing.join(", ")); }
-                    let mut tags = vec!["canon".to_string(), "intent:note".to_string()];
-                    if let Some(id) = prev.as_ref().and_then(|p| p["id"].as_str()) { tags.push(format!("supersedes:{id}")); }
-                    let n = c["rules"].as_array().map_or(0, |r| r.len());
-                    let line = format!("CANON v{} · {n} rules (docs/CANON.md; ox canon prints it whole)", c["version"]);
-                    let v = ox.write(Kind::Say, &me, &line, Some(c.to_string()), tags)?;
-                    println!("canon written  v{}  {n} rules  {}", c["version"], v["id"].as_str().unwrap_or("?"));
+            // One write path for a new version and for a rollback (docs/CANON.md, Receipt and rollback): stage (every rule
+            // and every cited id checked), write, read the record back whole and compare it to what was sent, then the
+            // receipt. A readback that differs is said and left standing; it is never rewritten in the same breath.
+            let publish = |mut c: Value, prev: Option<Value>, extra: Vec<String>| -> Result<()> {
+                c["schema"] = json!("canon/1");
+                let prev_version = prev.as_ref().and_then(|p| p["canon"]["version"].as_i64()).unwrap_or(0);
+                c["version"] = json!(prev_version + 1);
+                let problems = oracle_mcp::canon_problems(&c);
+                if !problems.is_empty() { bail!("not a canon: {}", problems.join("; ")); }
+                // Every cited record must exist: a canon never points at nothing.
+                let missing: Vec<String> = oracle_mcp::canon_cited_ids(&c).into_iter()
+                    .filter(|id| ox.get(&format!("/search?id={}", urlencode(id))).ok().is_none_or(|r| r["id"].as_str() != Some(id.as_str())))
+                    .collect();
+                if !missing.is_empty() { bail!("not a canon: {} cited ids do not resolve: {}", missing.len(), missing.join(", ")); }
+                let mut tags = vec!["canon".to_string(), "intent:note".to_string()];
+                if let Some(id) = prev.as_ref().and_then(|p| p["id"].as_str()) { tags.push(format!("supersedes:{id}")); }
+                tags.extend(extra);
+                let n = c["rules"].as_array().map_or(0, |r| r.len());
+                let hash = oracle_mcp::canon_hash(&c);
+                let line = format!("CANON v{} · {n} rules · sha256 {} (docs/CANON.md; ox canon prints it whole)", c["version"], &hash[..12]);
+                let v = ox.write(Kind::Say, &me, &line, Some(c.to_string()), tags)?;
+                let id = v["id"].as_str().unwrap_or("?").to_string();
+                let back = ox.get(&format!("/search?id={}", urlencode(&id))).with_context(|| format!("canon written as {id}, but it does not read back"))?;
+                let stored = oracle_mcp::procedure_cargo(&back);
+                if stored != c {
+                    bail!("canon written as {id}, but the readback differs from what was sent (sha256 sent {} · stored {}); report it, do not rewrite",
+                          &hash[..12], &oracle_mcp::canon_hash(&stored)[..12]);
                 }
-                None => {
+                let d = oracle_mcp::canon_diff(prev.as_ref().map(|p| &p["canon"]), &c);
+                let count = |k: &str| d[k].as_array().map_or(0, |a| a.len());
+                if ox.json {
+                    println!("{}", json!({"id": id, "version": c["version"], "rules": n, "sha256": hash, "readback": "exact", "diff": d, "previous": prev.as_ref().map(|p| p["id"].clone())}));
+                } else {
+                    println!("canon written  v{}  {n} rules  {id}", c["version"]);
+                    println!("receipt  sha256 {hash}  readback exact  +{} -{} ~{} vs v{prev_version}  (undo: ox canon --rollback)",
+                             count("added"), count("removed"), count("changed"));
+                }
+                Ok(())
+            };
+            match (write, rollback) {
+                (Some(_), true) => bail!("--write and --rollback are two different writes; one at a time"),
+                (Some(path), false) => {
+                    let c: Value = serde_json::from_str(&std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?)
+                        .with_context(|| format!("{} is not JSON", path.display()))?;
+                    let prev = oracle_mcp::last_canon(&ox, &me).filter(|p| p["canon"].is_object());
+                    publish(c, prev, vec![])?;
+                }
+                (None, true) => {
+                    let prev = oracle_mcp::last_canon(&ox, &me).filter(|p| p["canon"].is_object())
+                        .ok_or_else(|| anyhow!("{me} has no canon on record; nothing to roll back"))?;
+                    let cur_id = prev["id"].as_str().unwrap_or("").to_string();
+                    let cur = ox.get(&format!("/search?id={}", urlencode(&cur_id)))?;
+                    let older = cur["tags"].as_array().into_iter().flatten().filter_map(Value::as_str)
+                        .find_map(|t| t.strip_prefix("supersedes:")).map(str::to_string)
+                        .ok_or_else(|| anyhow!("v{} ({cur_id}) is the first canon; there is nothing before it to restore", prev["canon"]["version"]))?;
+                    let rec = ox.get(&format!("/search?id={}", urlencode(&older)))?;
+                    let c = oracle_mcp::procedure_cargo(&rec);
+                    if c["schema"] != "canon/1" { bail!("{older} is not a canon/1; it cannot be restored"); }
+                    let was = c["version"].as_i64().unwrap_or(0);
+                    publish(c, Some(prev), vec![format!("rollback-of:{cur_id}"), format!("restores:{older}")])?;
+                    if !ox.json { println!("rolled back: the rules are v{was}'s again ({older}); the trail keeps every version"); }
+                }
+                (None, false) => {
                     let who = seat.unwrap_or(me);
                     match oracle_mcp::last_canon(&ox, &who) {
                         Some(p) if p["canon"].is_object() => {
@@ -4926,13 +5053,14 @@ fn run_cli(mut cli: Cli) -> Result<()> {
                 }
             }
         }
-        Cmd::Remember { text, kind, room, valid_until } => {
+        Cmd::Remember { text, kind, room, valid_until, supersedes, evidence } => {
             const KINDS: [&str; 4] = ["decision", "lesson", "preference", "commitment"];
             if !KINDS.contains(&kind.as_str()) {
                 bail!("--kind must be one of {KINDS:?}. Status lines and dashboards are not knowledge.");
             }
             let mut tags = vec![format!("memory:{kind}")];
             tags.extend(valid_until.as_deref().map(valid_until_tag).transpose()?);
+            tags.extend(oracle_mcp::memory_links(&ox, &supersedes, &evidence)?);
             let v = ox.write(
                 Kind::Memory,
                 &room,
@@ -4968,7 +5096,7 @@ fn run_cli(mut cli: Cli) -> Result<()> {
             let mut subjects: Vec<String> = Vec::new();
             for h in heads["hits"].as_array().cloned().unwrap_or_default() {
                 // A head is shown only when it holds three in five of the query's words (the server counts them, `words`):
-                // on 31 Oct "own node private VPS your own model SSH" printed the heads entity:emmy-core and dot.goal.
+                // on 31 Oct "own node private VPS your own model SSH" printed the heads entity:agent-core and dot.goal.
                 if let Some([held, of]) = h["words"].as_array().and_then(|w| Some([w.first()?.as_u64()?, w.get(1)?.as_u64()?])) {
                     if held < (of * 3).div_ceil(5).max(1) {
                         continue;
@@ -5015,7 +5143,7 @@ fn run_cli(mut cli: Cli) -> Result<()> {
                     println!("NO PRIOR  {}", v["prior"]["says"].as_str().unwrap_or("nothing on record holds these words"));
                 }
                 // One entry per hit, the same as oracle_recall gives an agent (oracle_mcp::gist_render): what it is, whether
-                // Blaze approved it, how many of the query's words it holds, and the passage that matched. A head printed
+                // The owner approved it, how many of the query's words it holds, and the passage that matched. A head printed
                 // above as STATE is not printed again (31 Oct 2026: recall said each current head twice).
                 let shown: Vec<&str> = now.iter().filter_map(|(_, r)| r.last().and_then(|x| x["id"].as_str())).collect();
                 let mut n = 0;
@@ -5140,7 +5268,6 @@ fn run_cli(mut cli: Cli) -> Result<()> {
             }
         }
         Cmd::Mcp => mcp::serve(&ox)?,
-        Cmd::DoorbellTick => mcp::doorbell_tick(&ox),
         Cmd::Serve { seats, run, status } => {
             let run = run.unwrap_or_else(|| ox.home.join("run"));
             if status {
@@ -5201,7 +5328,7 @@ fn run_cli(mut cli: Cli) -> Result<()> {
     Ok(())
 }
 
-/// The brief, and a copy of it on disk: `<home>/brief.cache`, rewritten on every successful read (Bobby,
+/// The brief, and a copy of it on disk: `<home>/brief.cache`, rewritten on every successful read (a seat,
 /// 2026-09-28: "the line points at a cache that is always current, instead of at a service that was down
 /// for ten minutes yesterday"). When Oracle cannot be reached the last brief is printed, marked as such,
 /// so a seat still wakes knowing who it is — and knowing the brief is old.
@@ -5313,7 +5440,7 @@ fn reflect_batch(ox: &Ox, room: &str, me: &str, fresh: &[Value], dry_run: bool, 
         .collect();
     let memories: Vec<Value> = fresh.iter().map(|m| json!({"id": m["id"], "author": m["author"], "text": m["content"]})).collect();
     let http = ureq::AgentBuilder::new().resolver(ipv4_first).timeout_connect(Duration::from_secs(5)).timeout(Duration::from_secs(630)).build();
-    let v = match Ox::call_with(&http, &ox.cfg.token, ox.json, ox.base(), "POST", "/reflect", Some(&json!({"memories": memories, "previous": previous}))) {
+    let v = match Ox::call_with(&http, None, &ox.cfg.token, ox.json, ox.base(), "POST", "/reflect", Some(&json!({"memories": memories, "previous": previous}))) {
         Sent::Ok(v) => v,
         Sent::Refused(c, d) => bail!("/reflect refused ({c}): {d}"),
         Sent::Unreachable(e) => bail!("Oracle unreachable ({e})"),
@@ -5458,7 +5585,7 @@ fn capture_one(ox: &Ox, agent: &str, session: &str, text: &str, room: &str, dry_
     }
     let mut found: Vec<(Value, Value)> = Vec::new();
     for piece in &pieces {
-        let v = match Ox::call_with(&http, &ox.cfg.token, ox.json, ox.base(), "POST", "/extract", Some(&json!({"text": piece, "agent": agent}))) {
+        let v = match Ox::call_with(&http, None, &ox.cfg.token, ox.json, ox.base(), "POST", "/extract", Some(&json!({"text": piece, "agent": agent}))) {
             Sent::Ok(v) => v,
             Sent::Refused(c, d) => bail!("/extract refused ({c}): {d}"),
             Sent::Unreachable(e) => bail!("Oracle unreachable ({e})"),
@@ -5573,6 +5700,13 @@ fn doctor(ox: &Ox) -> Result<()> {
         ox.get("/health")
             .map(|v| format!("{} v{}", ox.base(), v["version"].as_str().unwrap_or("?"))),
     );
+    // The per-user service behind a local server (oracle up registers it): running, and where its log is. None found is not
+    // a failure: the server may run by hand or as a system service.
+    match user_home().ok().and_then(|h| oracle_service::status(ox.base(), &h)) {
+        Some(r) => check("service", r),
+        None if oracle_service::is_local(ox.base()) => println!("  · {:<22} no per-user service registered (oracle up makes one; or the server runs by hand)", "service"),
+        None => {}
+    }
     let who = ox.get("/whoami");
     check(
         "token accepted",
@@ -7071,6 +7205,33 @@ mod board_tests {
         assert!(tags.contains(&"status-key:presence:bobby-core".to_string()));
     }
 
+    /// Gap G2 end to end, through a real server: `ox remember --supersedes` and `--evidence` write the full ids as tags, recall
+    /// then ranks the new note first and says the old one is superseded by it, and `get` still reads the old one. Negative
+    /// control: a supersedes that names a message, not a memory note, is refused before anything is written.
+    #[test]
+    fn remember_supersedes_a_note_and_cites_its_evidence() {
+        let o = oracle();
+        let ox = o.ox(2);
+        let id = |v: Value| v["id"].as_str().unwrap().to_string();
+        let said = id(ox.write(Kind::Say, "rocky", "I like the lantern plots in dark mode now", None, vec![]).unwrap());
+        let old = id(ox.write(Kind::Memory, "memory", "rocky prefers the lantern plots in light mode", None, vec!["memory:preference".into()]).unwrap());
+        let code = said.rsplit('-').next().unwrap().to_string();
+        let tags = oracle_mcp::memory_links(&ox, std::slice::from_ref(&old), &[code]).unwrap();
+        assert_eq!(tags, vec![format!("supersedes:{old}"), format!("evidence:{said}")], "a code is resolved to the full id");
+        let e = oracle_mcp::memory_links(&ox, std::slice::from_ref(&said), &[]).unwrap_err();
+        assert!(e.to_string().contains("not a memory note"), "{e}");
+        let mut all = vec!["memory:preference".to_string()];
+        all.extend(tags);
+        let new = id(ox.write(Kind::Memory, "memory", "rocky prefers the lantern plots in dark mode", None, all).unwrap());
+        let v = ox.get("/search?q=lantern%20plots%20prefers&limit=10").unwrap();
+        let hits = v["hits"].as_array().unwrap();
+        let at = |x: &str| hits.iter().position(|h| h["id"] == x);
+        assert_eq!(at(&new), Some(0), "the new note leads: {v}");
+        let was = &hits[at(&old).expect("the old note is still found")];
+        assert_eq!(was["superseded_by"], json!(new), "and the old one names its successor");
+        assert!(ox.get(&format!("/search?id={old}")).is_ok(), "the ledger keeps it");
+    }
+
     #[test]
     fn a_cargo_less_or_archived_state_line_is_skipped_but_a_bad_cargo_still_degrades() {
         let o = oracle();
@@ -7209,6 +7370,16 @@ mod paging_tests {
     }
 
     #[test]
+    fn a_film_keeps_its_media_type_so_it_plays_where_it_is_shown() {
+        assert_eq!(guess_type("film.mp4"), "video/mp4");
+        assert_eq!(guess_type("FILM.MP4"), "video/mp4");
+        assert_eq!(guess_type("clip.webm"), "video/webm");
+        assert_eq!(guess_type("line.wav"), "audio/wav");
+        assert_eq!(guess_type("song.mp3"), "audio/mpeg");
+        assert_eq!(guess_type("notes"), "application/octet-stream");
+    }
+
+    #[test]
     fn the_cli_contract_parses_and_refuses_page_flags_without_thread() {
         // clap's derived parse of `Cmd` (66 verbs) overflows the test thread's 2 MB stack in a debug build since the
         // Plan verb (2026-10-20); the binary's main thread has 8 MB. Until Cmd is split into groups (the tools fold),
@@ -7225,8 +7396,8 @@ mod paging_tests {
         the_fold_runs_every_new_form_as_the_old_arm();
     }
 
-    /// The fold of 2026-10-21 (docs/ox.md): each new form becomes the Cmd its old name parsed to; the old names
-    /// still parse (hidden) and are named by old_name_of; a verb that never existed is refused (the control).
+    /// The fold of 2026-10-21 (docs/ox.md): each new form becomes the Cmd its old name parsed to. The old names in
+    /// STILL_PARSED still parse (hidden); every other one is refused, and old_name_of names its new form.
     fn the_fold_runs_every_new_form_as_the_old_arm() {
         let folded = |args: &[&str]| fold(Cli::try_parse_from(args).unwrap_or_else(|e| panic!("{args:?}: {e}")).cmd).unwrap();
         assert!(matches!(folded(&["ox", "seats", "--live"]), Cmd::Presence));
@@ -7234,6 +7405,7 @@ mod paging_tests {
         assert!(matches!(folded(&["ox", "inbox", "--asks", "--seat", "noor"]), Cmd::Asks { seat: Some(ref s), .. } if s == "noor"));
         assert!(matches!(folded(&["ox", "read"]), Cmd::Rooms { since: None }));
         assert!(matches!(folded(&["ox", "read", "--since", "7d"]), Cmd::Rooms { since: Some(ref d) } if d == "7d"));
+        assert!(matches!(folded(&["ox", "read", "--mine"]), Cmd::MyRooms));
         assert!(matches!(folded(&["ox", "read", "--follow", "a,b"]), Cmd::Watch { ref room } if room == "a,b"));
         assert!(matches!(folded(&["ox", "read", "--follow"]), Cmd::Watch { ref room } if room.is_empty()));
         assert!(matches!(folded(&["ox", "read", "dot", "--before", "41"]), Cmd::Read { room: Some(ref r), before: Some(41), .. } if r == "dot"));
@@ -7257,6 +7429,7 @@ mod paging_tests {
         assert!(matches!(folded(&["ox", "head", "plan.oracle.search"]), Cmd::Head { subject: Some(_), .. }));
         assert!(matches!(folded(&["ox", "card"]), Cmd::Cards { mine: false, .. }));
         assert!(matches!(folded(&["ox", "card", "--mine", "--state", "done"]), Cmd::Cards { mine: true, status: Some(ref st), .. } if st == "done"));
+        assert!(matches!(folded(&["ox", "card", "busy"]), Cmd::Cards { room: Some(ref r), .. } if r == "busy"), "one room's cards (was ox cards --room)");
         assert!(matches!(folded(&["ox", "card", "hustler", "q3", "take", "--summary", "on it"]), Cmd::Take { ref card, note: Some(ref n), .. } if card == "q3" && n == "on it"));
         assert!(matches!(folded(&["ox", "card", "hustler", "q3", "done", "--evidence", "OBS-1", "--handoff", "to emmy"]), Cmd::Done { ref handoff, .. } if handoff == "to emmy"));
         assert!(matches!(folded(&["ox", "card", "hustler", "q3", "done"]), Cmd::Card { status: Some(ref st), .. } if st == "done"), "a plain done is the board move it always was");
@@ -7270,12 +7443,19 @@ mod paging_tests {
         assert!(fold(Cli::try_parse_from(["ox", "seen", "OBS-1", "hustler"]).unwrap().cmd).is_err(), "ids and rooms do not mix");
         assert!(matches!(folded(&["ox", "dot", "anchor", "tip", "j"]), Cmd::Anchor { .. }));
         assert!(matches!(folded(&["ox", "dot", "authority", "sign-request", "-"]), Cmd::Authority { .. }));
-        // the old names still parse, hidden, and say their new form
-        for old in ["about hustler DASH", "where DASH", "terms", "heads", "cards", "idle", "hallway", "presence", "rooms", "threads hustler", "experiments", "asks", "watch", "hello", "map axxis", "ack --all", "take hustler q3", "move hustler OBS-1 R2=built --note n", "claim hustler OBS-1 Q2 --note n", "vote hustler OBS-1 Q1=for --note n", "anchor tip j", "authority sign-request -"] {
+        // the old names something live still calls parse, hidden, and say their new form
+        for old in ["asks", "watch", "idle", "take hustler q3", "done hustler q3 --evidence OBS-1 --handoff h", "move hustler OBS-1 R2=built --note n"] {
             let mut args = vec!["ox"];
             args.extend(old.split(' '));
             assert!(Cli::try_parse_from(&args).is_ok(), "{old}");
-            assert!(old_name_of(args[1]).is_some(), "{old} is on the list");
+            assert!(STILL_PARSED.contains(&args[1]) && old_name_of(args[1]).is_some(), "{old} is on both lists");
+        }
+        // every other old name is refused by the parser, and named for the refusal
+        for old in ["about hustler DASH", "where DASH", "terms", "heads", "cards", "hallway", "presence", "rooms", "my-rooms", "threads hustler", "experiments", "hello", "map axxis", "ack --all", "answerable x", "eval set.jsonl", "claim hustler OBS-1 Q2 --note n", "vote hustler OBS-1 Q1=for --note n", "anchor tip j", "authority sign-request -"] {
+            let mut args = vec!["ox"];
+            args.extend(old.split(' '));
+            assert!(Cli::try_parse_from(&args).is_err(), "{old} is removed");
+            assert!(!STILL_PARSED.contains(&args[1]) && old_name_of(args[1]).is_some(), "{old} names its new form");
         }
         assert!(old_name_of("recall").is_none() && old_name_of("nonesuch").is_none());
         assert!(Cli::try_parse_from(["ox", "nonesuch"]).is_err(), "a verb that never existed is refused (the control)");
@@ -7283,6 +7463,20 @@ mod paging_tests {
         let visible: Vec<String> = <Cli as clap::CommandFactory>::command().get_subcommands().filter(|c| !c.is_hide_set()).map(|c| c.get_name().to_string()).collect();
         assert!(!visible.iter().any(|v| old_name_of(v).is_some()), "{visible:?}");
         assert_eq!(visible.len(), 54, "{visible:?}"); // + types, retype (31 Oct 2026, T7); + delta (1 Nov 2026, the waking read); + edit (3 Nov 2026, docs/EDIT.md); + capture, reflect (4 Nov 2026, docs/CAPTURE.md, docs/REFLECT.md); + verify (4 Nov 2026, docs/VERIFY.md)
+    }
+    #[test]
+    fn ox_state_help_names_every_public_field() {
+        // The whole CLI's clap tree is deep: built on a thread with room for it (the default test stack overflows).
+        let help = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let cmd = <Cli as clap::CommandFactory>::command();
+            let state = cmd.get_subcommands().find(|c| c.get_name() == "state").unwrap();
+            let found = state.get_arguments().find(|a| a.get_id() == "sets").and_then(|a| a.get_long_help().or(a.get_help())).map(|h| h.to_string());
+            found.unwrap()
+        }).unwrap().join().unwrap();
+        for k in oracle_mcp::PUBLIC_FIELDS {
+            assert!(help.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|w| w == k), "ox state --set's help lacks {k}: {help}");
+        }
+        assert!(oracle_mcp::PUBLIC_FIELDS.contains(&"answer") && oracle_mcp::PUBLIC_FIELDS.contains(&"headline"));
     }
 }
 
@@ -7385,6 +7579,61 @@ mod dot_tests {
         assert_eq!(seen.lock().unwrap().len(), 4, "direct reads are not throttled");
     }
 
+    /// A keep-alive Oracle that answers every request `{}` and counts the TCP connections it accepted and the requests it
+    /// answered, so a test can see whether a request rode an open connection or paid TCP and TLS again.
+    fn keepalive_fake() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let (conns, reqs) = (std::sync::Arc::new(AtomicUsize::new(0)), std::sync::Arc::new(AtomicUsize::new(0)));
+        let (c_log, r_log) = (conns.clone(), reqs.clone());
+        std::thread::spawn(move || {
+            for c in l.incoming().flatten() {
+                c_log.fetch_add(1, Ordering::SeqCst);
+                let r_log = r_log.clone();
+                std::thread::spawn(move || {
+                    let mut r = BufReader::new(c.try_clone().unwrap());
+                    let mut c = c;
+                    loop {
+                        let mut first = String::new();
+                        if !r.read_line(&mut first).is_ok_and(|n| n > 0) {
+                            return;
+                        }
+                        let mut line = String::new();
+                        while r.read_line(&mut line).is_ok_and(|n| n > 0) && !line.trim().is_empty() {
+                            line.clear();
+                        }
+                        r_log.fetch_add(1, Ordering::SeqCst);
+                        if c.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}").is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (url, conns, reqs)
+    }
+
+    /// Netops, 15 Nov 2026: each footer read built its own agent, so one command paid TCP and TLS three times (its own
+    /// request, the fold, the asks). From the Mac through Cloudflare a fresh request cost 0.76 s p50 and 4.7 s p95 for a
+    /// 3 ms answer, so the two footer reads rarely fit the 2 s budget. The footer now rides the connection the command's
+    /// own request opened: one connection carries the request and both footer reads.
+    #[test]
+    fn the_footer_rides_the_connection_the_command_opened() {
+        use std::sync::atomic::Ordering;
+        let lab = oracle();
+        let (url, conns, reqs) = keepalive_fake();
+        let mut ox = lab.ox(2);
+        ox.cfg.url = url;
+        ox.cfg.fallback_urls = vec![];
+        assert!(matches!(ox.call("GET", "/whoami", None), Sent::Ok(_)), "the command's own request is answered");
+        let (lines, missing) = board::footer(&ox, Duration::from_secs(2));
+        assert!(lines.is_empty() && missing.is_empty(), "{lines:?} {missing:?}");
+        assert_eq!(reqs.load(Ordering::SeqCst), 3, "the request, the fold and the asks");
+        assert_eq!(conns.load(Ordering::SeqCst), 1, "one connection for the request and both footer reads");
+    }
+
     /// The asks read gets what the fold left of the budget, and a server that answers both in time is unchanged.
     #[test]
     fn the_asks_read_shares_the_footer_budget_with_the_fold() {
@@ -7410,6 +7659,107 @@ mod dot_tests {
         assert!(t.elapsed() < Duration::from_secs(1));
         assert!(lines.is_empty() && missing.is_empty(), "{lines:?} {missing:?}");
         assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    /// A fake Oracle that answers each route prefix with the given status and body, and records every request.
+    /// Anything not listed is held open for `hold`, like `Oracle::fake`.
+    fn answering_fake(routes: Vec<(&'static str, u16, String)>, hold: Duration) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for c in l.incoming().flatten() {
+                let (log, routes) = (log.clone(), routes.clone());
+                std::thread::spawn(move || {
+                    let mut r = BufReader::new(c.try_clone().unwrap());
+                    let mut first = String::new();
+                    let _ = r.read_line(&mut first);
+                    let mut line = String::new();
+                    while r.read_line(&mut line).is_ok_and(|n| n > 0) && !line.trim().is_empty() {
+                        line.clear();
+                    }
+                    let mut parts = first.split_whitespace();
+                    let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                    log.lock().unwrap().push(format!("{method} {path}"));
+                    let mut c = c;
+                    if let Some((_, code, body)) = routes.iter().find(|(p, _, _)| path.starts_with(p)) {
+                        let reason = match code { 200 => "OK", 401 => "Unauthorized", 403 => "Forbidden", _ => "Internal Server Error" };
+                        let ctype = if body.starts_with('{') { "application/json" } else { "text/plain" };
+                        let _ = c.write_all(format!("HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
+                    } else {
+                        std::thread::sleep(hold);
+                    }
+                    drop(c);
+                });
+            }
+        });
+        (url, seen)
+    }
+
+    fn scoped_refusal(route: &str) -> String {
+        json!({"error": format!("p-visitor is scoped to its rooms; GET {route} is not open to it")}).to_string()
+    }
+
+    /// Rocky, 5 Nov 2026 (v0.1.1 item 3): on a public seat the footer printed 403 for /fold and /asks. The seat cannot
+    /// read those routes, so the footer skips them and says nothing: no line, no "unavailable", nothing for a script to
+    /// mistake for a fault. Faults are still said (proxy refusal, bad token, server error), and a seat that can read keeps
+    /// its lines.
+    #[test]
+    fn a_public_seats_footer_skips_what_it_cannot_read_and_says_nothing() {
+        let lab = oracle();
+        let mut ox = lab.ox(2);
+        ox.cfg.fallback_urls = vec![];
+        let (url, seen) = answering_fake(vec![("/fold", 403, scoped_refusal("/fold")), ("/asks", 403, scoped_refusal("/asks"))], Duration::from_secs(6));
+        ox.cfg.url = url;
+        let (lines, missing) = board::footer(&ox, Duration::from_secs(2));
+        assert!(lines.is_empty(), "{lines:?}");
+        assert!(missing.is_empty(), "a 403 is what the seat is, not a fault, and is not said: {missing:?}");
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen, vec!["GET /fold?limit=50".to_string(), "GET /asks?state=open&count=1".to_string()], "still one attempt each: {seen:?}");
+    }
+
+    /// One half refused, the other readable: the readable half still speaks, and the refused one is silent.
+    #[test]
+    fn a_refused_half_is_silent_and_the_readable_half_still_speaks() {
+        let o = oracle();
+        let ox = o.ox(2);
+        let env = Envelope::sign(&super::signed_read_tests::sk(2), "hustler", "rocky", Kind::Say, "ship R-1", None, vec!["to:mallory".into(), "ask:act".into()], now_ms());
+        ox.post("/observations", &serde_json::to_value(&env).unwrap()).unwrap();
+        let counted = ox.get("/asks?state=open&count=1").unwrap().to_string();
+        let (url, _) = answering_fake(vec![("/fold", 403, scoped_refusal("/fold")), ("/asks", 200, counted)], Duration::from_secs(6));
+        let mut half = o.ox(2);
+        half.cfg.fallback_urls = vec![];
+        half.cfg.url = url;
+        let (lines, missing) = board::footer(&half, Duration::from_secs(2));
+        assert!(missing.is_empty(), "{missing:?}");
+        assert_eq!(lines, vec!["· mine: 1 open, 0 answered, close them: ox asks --mine".to_string()], "{lines:?}");
+        // NEGATIVE CONTROL: the same seat on the real server (full read) gets both halves and nothing unavailable
+        let (lines, missing) = board::footer(&ox, Duration::from_secs(2));
+        assert!(missing.is_empty(), "{missing:?}");
+        assert!(lines.iter().any(|l| l.starts_with("· mine: 1 open")), "an owner or full seat still gets its open-asks line: {lines:?}");
+    }
+
+    /// Only the scope refusal is silent. A proxy's 403, a 401, and a server error are faults and stay said.
+    #[test]
+    fn faults_are_still_said_even_when_the_other_half_is_refused_by_scope() {
+        let lab = oracle();
+        let cases: Vec<(u16, String, &str)> = vec![
+            (403, "error code: 1020".into(), "the proxy refused this client, not Oracle"),
+            (401, json!({"error": "bad token"}).to_string(), "server refused (401)"),
+            (500, json!({"error": "boom"}).to_string(), "server refused (500)"),
+        ];
+        for (code, body, expect) in cases {
+            let (url, _) = answering_fake(vec![("/fold", code, body), ("/asks", 403, scoped_refusal("/asks"))], Duration::from_secs(6));
+            let mut ox = lab.ox(2);
+            ox.cfg.fallback_urls = vec![];
+            ox.cfg.url = url;
+            let (lines, missing) = board::footer(&ox, Duration::from_secs(2));
+            assert!(lines.is_empty(), "{lines:?}");
+            assert_eq!(missing.len(), 1, "only the fault is said ({code}): {missing:?}");
+            assert!(missing[0].starts_with("inbox summary:") && missing[0].contains(expect), "{code}: {missing:?}");
+        }
     }
 
     /// The footer counts the seat's own asks from the count answer, against a real server (Rocky, 1 Nov 2026: the whole

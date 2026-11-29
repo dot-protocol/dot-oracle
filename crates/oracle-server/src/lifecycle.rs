@@ -1,6 +1,6 @@
-//! The lifecycles as statecharts (Blaze, 1 Nov 2026: "go for the statechart"; David Khourshid's "Statecharts in 2 minutes").
-//! An obligation and an ask are each one chart: states, the events that move them, and who
-//! may send each event. The charts are data, so a test drives the real code ([`crate::tasks`], [`crate::asks`]) through
+//! The lifecycles as statecharts (the owner, 1 Nov 2026: "go for the statechart"; David Khourshid's "Statecharts in 2 minutes").
+//! An ask is one chart: states, the events that move them, and who
+//! may send each event. The charts are data, so a test drives the real code ([`crate::asks`]) through
 //! random event sequences and fails on any change of state that is not an edge here (tests/lifecycle.rs), and fails again if
 //! an edge here is never taken (a chart that allows more than the code does is wrong too). [`scxml`] writes a chart in the
 //! W3C format, which state.new and XState read, so a person can see it and simulate it.
@@ -29,42 +29,6 @@ pub struct Chart {
 const fn e(from: &'static str, event: &'static str, to: &'static str, when: &'static str) -> Edge {
     Edge { from, event, to, when }
 }
-
-/// One holder's part of an act, review or decide ask on a subject (`tasks::fold`). An event no edge names moves nothing:
-/// a reply, anything a non-holder says, a verdict on an act ask.
-pub const OBLIGATION: Chart = Chart {
-    id: "obligation",
-    about: "one holder's part of an addressed act, review or decide ask on a subject",
-    initial: "open",
-    states: &["open", "owned", "answered", "changes", "done", "cancelled"],
-    edges: &[
-        e("open", "commit.holder", "owned", "the holder says it takes it (intent:commit)"),
-        e("open", "result.holder", "answered", "the holder's result or receipt"),
-        e("owned", "result.holder", "answered", "the holder's result or receipt"),
-        // A review is settled by the holder's newest verdict on the current revision, and only there.
-        e("open", "verdict.approve.holder", "done", "review; on the current revision"),
-        e("owned", "verdict.approve.holder", "done", "review; on the current revision"),
-        e("answered", "verdict.approve.holder", "done", "review; on the current revision"),
-        e("changes", "verdict.approve.holder", "done", "review; on the current revision"),
-        e("open", "verdict.changes.holder", "changes", "review; on the current revision"),
-        e("owned", "verdict.changes.holder", "changes", "review; on the current revision"),
-        e("answered", "verdict.changes.holder", "changes", "review; on the current revision"),
-        e("done", "verdict.changes.holder", "changes", "review; the newest verdict wins"),
-        // A new current revision leaves the old verdict on its own revision: the review is open again, as far as the
-        // holder had got before it (the implementer's evidence, rev: with prev: naming the current one).
-        e("done", "revision.implementer", "open", "review; the holder had not committed or answered"),
-        e("done", "revision.implementer", "owned", "review; the holder had committed"),
-        e("done", "revision.implementer", "answered", "review; the holder had answered"),
-        e("changes", "revision.implementer", "open", "review; the holder had not committed or answered"),
-        e("changes", "revision.implementer", "owned", "review; the holder had committed"),
-        e("changes", "revision.implementer", "answered", "review; the holder had answered"),
-        // Closing is the asker's or a room decider's, and wins over everything; the newest close wins.
-        e("*", "close.asker", "done", ""),
-        e("*", "close.decider", "done", ""),
-        e("*", "cancel.asker", "cancelled", ""),
-        e("*", "cancel.decider", "cancelled", ""),
-    ],
-};
 
 /// Where an ask stands for one seat it names (`asks::asks_for`): the list it sits on in that seat's inbox. `off` is on
 /// none: the seat marked it done or no, delivered its part, or the ask settled with nothing left for it.
@@ -112,7 +76,7 @@ pub const ASK_FOR_SEAT: Chart = Chart {
     ],
 };
 
-pub const CHARTS: [&Chart; 2] = [&OBLIGATION, &ASK_FOR_SEAT];
+pub const CHARTS: [&Chart; 1] = [&ASK_FOR_SEAT];
 
 impl Chart {
     /// The edge an observed change takes, if the chart has one.
@@ -163,12 +127,10 @@ mod tests {
 
     #[test]
     fn scxml_names_every_state_and_starts_at_the_initial_one() {
-        let x = scxml(&OBLIGATION);
-        assert!(x.contains("name=\"obligation\" initial=\"open\""), "{x}");
-        for s in OBLIGATION.states {
+        let x = scxml(&ASK_FOR_SEAT);
+        assert!(x.contains(&format!("name=\"{}\" initial=\"{}\"", ASK_FOR_SEAT.id, ASK_FOR_SEAT.initial)), "{x}");
+        for s in ASK_FOR_SEAT.states {
             assert!(x.contains(&format!("<state id=\"{s}\"")), "{s}");
         }
-        assert!(x.contains("<transition event=\"verdict.approve.holder\" target=\"done\"/> <!-- review; on the current revision -->"), "{x}");
-        assert!(x.contains("<state id=\"cancelled\">\n    <transition event=\"close.asker\" target=\"done\"/>"), "a * edge is written on every state:\n{x}");
     }
 }

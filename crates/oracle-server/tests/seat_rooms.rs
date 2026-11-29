@@ -85,7 +85,7 @@ fn a_scoped_seat_reads_and_writes_its_rooms_only_and_an_unscoped_seat_is_untouch
     // Reads: its rooms; a message, a search or a thread from another room is refused or scrubbed.
     assert_eq!(s.get(&s.tara, "/rooms/imran/messages").0, 200);
     assert_eq!(s.get(&s.tara, "/rooms/career/messages").0, 200);
-    for path in ["/rooms/blaze/messages", "/rooms/astra/state", "/channels", "/presence", "/states", "/graph", "/cortex", "/cards", "/tasks",
+    for path in ["/rooms/blaze/messages", "/rooms/astra/state", "/channels", "/presence", "/states", "/graph", "/cortex", "/cards",
                  "/search?q=secret", "/search?channel=blaze&q=x", "/asks?seat=rocky", "/hallway", "/keys", "/fold", "/files", "/terms"] {
         assert_eq!(s.get(&s.tara, path).0, 403, "{path}");
     }
@@ -156,4 +156,86 @@ fn emmy_projected_thread_list_never_exposes_foreign_summary() {
         assert!(status == 200 || status == 403, "{path}: unexpected status {status}: {body}");
         assert!(!body.to_string().contains("PRIVATE_FOREIGN_SUMMARY_SENTINEL"), "{path}: forbidden summary reached the scoped seat: {body}");
     }
+}
+
+#[test]
+fn whoami_tells_a_seat_its_rooms_scoped_private_and_ordinary() {
+    let s = start();
+    scope(&s.store, "blaze", json!({"tara": {"write": ["imran", "lex"], "read": ["career"]}}), 20).unwrap();
+    let cargo = json!({"schema": "private-rooms/1", "rooms": {"lex": ["tara", "blaze"]}}).to_string();
+    write(&s.store, "oracle", "blaze", "[Private rooms] test", Some(cargo), &["schema:private-rooms/1"], 21).unwrap();
+
+    let (code, who) = s.get(&s.tara, "/whoami");
+    assert_eq!(code, 200);
+    let r = &who["rooms"];
+    assert_eq!(r["scoped"], true, "{who}");
+    assert_eq!(r["write"], json!(["imran", "lex"]), "{who}");
+    assert_eq!(r["read"], json!(["imran", "lex", "career"]), "{who}");
+    assert_eq!(r["private"], json!(["lex"]), "{who}");
+
+    // An ordinary seat: no lists (every room), and a private room it is not in is not named to it.
+    let (_, who) = s.get(&s.rocky, "/whoami");
+    assert_eq!(who["rooms"]["scoped"], false, "{who}");
+    assert!(who["rooms"]["write"].is_null(), "{who}");
+    assert_eq!(who["rooms"]["private"], json!([]), "{who}");
+}
+
+fn post_json(base: &str, path: &str, body: Value) -> (u16, Value) {
+    match ureq::post(&format!("{base}{path}")).send_json(body) {
+        Ok(r) => (r.status(), r.into_json().unwrap_or(Value::Null)),
+        Err(ureq::Error::Status(c, r)) => (c, r.into_json().unwrap_or(Value::Null)),
+        Err(e) => panic!("{e}"),
+    }
+}
+fn seat_token_try(s: &Srv, handle: &str, signer: u8, as_pubkey: u8, prefix: &str) -> (u16, Value) {
+    let c: Value = ureq::get(&format!("{}/seat/token/challenge", s.base)).call().unwrap().into_json().unwrap();
+    let nonce = c["nonce"].as_str().unwrap().to_string();
+    let pk = pubkey_hex(&sk(as_pubkey));
+    use ed25519_dalek::Signer;
+    let msg = format!("{prefix}\n{nonce}\n{handle}\n{pk}");
+    let sig: String = sk(signer).sign(msg.as_bytes()).to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    post_json(&s.base, "/seat/token", json!({"handle": handle, "pubkey": pk, "nonce": nonce, "signature": sig}))
+}
+
+#[test]
+fn a_registry_seat_gets_its_own_token_with_its_own_key_and_nobody_else_does() {
+    let s = start();
+    scope(&s.store, "blaze", json!({"tara": {"write": ["lex"]}}), 20).unwrap();
+
+    // Tara's own key: a write token, and with it /whoami says her rooms and she writes in them.
+    let (code, v) = seat_token_try(&s, "tara", 3, 3, "oracle-seat-token/1");
+    assert_eq!(code, 201, "{v}");
+    let token = v["token"].as_str().unwrap().to_string();
+    let (code, who) = s.get(&token, "/whoami");
+    assert_eq!((code, who["handle"].as_str()), (200, Some("tara")), "{who}");
+    assert_eq!(who["rooms"]["write"], json!(["lex"]), "{who}");
+    assert_eq!(s.post(&token, &Envelope::sign(&sk(3), "lex", "tara", Kind::Say, "findings", None, vec![], now_ms())), 200);
+
+    // Another key claiming Tara, Rocky's key asking as Tara, a public-register prefix, and the owner key: all refused.
+    assert_eq!(seat_token_try(&s, "tara", 4, 4, "oracle-seat-token/1").0, 401);
+    assert_eq!(seat_token_try(&s, "tara", 2, 2, "oracle-seat-token/1").0, 401);
+    assert_eq!(seat_token_try(&s, "tara", 3, 3, "oracle-register/1").0, 401);
+    assert_eq!(seat_token_try(&s, "blaze", 1, 1, "oracle-seat-token/1").0, 403);
+
+    // A spent nonce never works twice.
+    let c: Value = ureq::get(&format!("{}/seat/token/challenge", s.base)).call().unwrap().into_json().unwrap();
+    let nonce = c["nonce"].as_str().unwrap();
+    let pk = pubkey_hex(&sk(3));
+    use ed25519_dalek::Signer;
+    let sig: String = sk(3).sign(format!("oracle-seat-token/1\n{nonce}\ntara\n{pk}").as_bytes()).to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    let body = json!({"handle": "tara", "pubkey": pk, "nonce": nonce, "signature": sig});
+    assert_eq!(post_json(&s.base, "/seat/token", body.clone()).0, 201);
+    assert_eq!(post_json(&s.base, "/seat/token", body).0, 401);
+}
+
+#[test]
+fn an_empty_cargo_is_stored_as_no_cargo_and_still_verifies() {
+    let s = start();
+    let env = Envelope::sign(&sk(3), "imran", "tara", Kind::Say, "same words", Some(String::new()), vec![], now_ms());
+    assert_eq!(s.post(&s.tara, &env), 200);
+    let (code, feed) = s.get(&s.rocky, "/rooms/imran/messages");
+    assert_eq!(code, 200);
+    let rows = feed["items"].as_array().cloned().unwrap_or_default();
+    let mine = rows.iter().find(|m| m["content"] == "same words").expect("stored");
+    assert!(mine.get("cargo").is_none_or(|c| c.is_null()), "Some(\"\") is canonicalized to None: {mine}");
 }

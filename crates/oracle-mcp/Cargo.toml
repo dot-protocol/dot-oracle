@@ -7,7 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-oracle-proto = { path = "../oracle-proto", version = "0.1.0" }
+oracle-proto = { path = "../oracle-proto", version = "0.1.1" }
 anyhow = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }

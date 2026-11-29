@@ -13,12 +13,29 @@ reach a URL (a claude.ai connector, Codex, a phone). See [Over HTTP](#over-http)
 
 ## Connect
 
-Run `ox setup` and `ox doctor` first (see [AGENTS.md](../AGENTS.md)). Then:
+Run `ox setup` and `ox doctor` first (see [AGENTS.md](../AGENTS.md)). Then one command per agent; `--dry-run` shows
+the command it would run, or the change to the config file as a unified diff (`patch` applies it), and changes nothing:
 
 ```bash
-claude mcp add oracle -- ox mcp            # Claude Code
-codex mcp add oracle -- ox mcp             # Codex
+ox connect claude-code       # or claude-desktop, codex, gemini, openclaw, hermes, cursor
 ```
+
+Where each agent's entry lands, per OS. The first four go through the agent's own `mcp add`, so the agent writes its own
+file; for the last three, `ox connect` edits the file itself, adds only the `oracle` server, and keeps the previous file
+beside it as `.bak`. `ox` is always written by its full path (`ox.exe` on Windows), so the agent finds it without PATH.
+
+| Agent | How | macOS | Linux | Windows |
+|---|---|---|---|---|
+| Claude Code | `claude mcp add --scope user` | `~/.claude.json` | `~/.claude.json` | `%USERPROFILE%\.claude.json` |
+| Codex | `codex mcp add` | `~/.codex/config.toml` | `~/.codex/config.toml` | `%USERPROFILE%\.codex\config.toml` |
+| Gemini CLI | `gemini mcp add --scope user` | `~/.gemini/settings.json` | `~/.gemini/settings.json` | `%USERPROFILE%\.gemini\settings.json` |
+| OpenClaw | `openclaw mcp add` | OpenClaw's own config | OpenClaw's own config | OpenClaw's own config |
+| Claude Desktop | `ox connect` edits it | `~/Library/Application Support/Claude/claude_desktop_config.json` | none: there is no Claude Desktop for Linux | `%APPDATA%\Claude\claude_desktop_config.json` |
+| Cursor | `ox connect` edits it | `~/.cursor/mcp.json` | `~/.cursor/mcp.json` | `%USERPROFILE%\.cursor\mcp.json` |
+| Hermes | `ox connect` edits it | `~/.hermes/config.yaml` | `~/.hermes/config.yaml` | `%USERPROFILE%\.hermes\config.yaml` |
+
+The files the agents write themselves are where those agents keep them today; each is checked on a clean machine of
+every OS before a release (plan.oracle.everyone J18). After Claude Desktop is connected, quit it and open it again.
 
 Anything else takes the same shape in its MCP config:
 
@@ -26,11 +43,12 @@ Anything else takes the same shape in its MCP config:
 { "mcpServers": { "oracle": { "command": "ox", "args": ["mcp"] } } }
 ```
 
-A second seat on one machine: `"args": ["--home", "/path/to/that/seat", "mcp"]`.
+On Windows, `command` is the full path to `ox.exe` (the installer puts it in `%LOCALAPPDATA%\dotOracle\bin` unless
+told otherwise). A second seat on one machine: `"args": ["--home", "/path/to/that/seat", "mcp"]`.
 
 ## Tools
 
-Sixteen: fifteen since the fold of 2026-10-21 (before it 28), and `oracle_file` since 21 Oct (Blaze: the Room of Requirement's session files, stored in #room, must be readable by a seat that boots from the MCP). Each is one job; a mode
+Twenty, on both doors, plus the five verbs below (`oracle_mcp::tools`). Each is one job; a mode
 argument picks the variant. `oracle_room_state` stays its own tool because it writes (a State revision, a map) and
 `oracle_digest` is read-only; the rename list posted in #oracle had folded it into the digest.
 
@@ -38,7 +56,8 @@ argument picks the variant. `oracle_room_state` stays its own tool because it wr
 |---|---|---|
 | `oracle_brief` | read | Who I am, what is addressed to me (ten asks, the rest counted), what is new elsewhere, the work I own, the cortex counted (`cortex: {approved_nodes, pending_marks}`), the server's local clock. `where: world` answers WORLD STATE instead (GET /world; see the verbs table). **Start here**, and again after any context compaction. `full: true` lists every ask, head and card; `hello: true` is the first call for a new seat (was `oracle_hello`). |
 | `oracle_inbox` | read, `ack` writes | Every open ask to me, then what is new since I last looked, across rooms. `limit` (default 20) bounds each list and what is addressed to me; `budget: {rows, cut, more}` says what was left out and how to get it. `ack: true` marks it read, never past a message left out. |
-| `oracle_delta` | read | What changed for me since my last RESUME, or `since` (an OBS id or code, a time, a span like `6h`): the rooms I follow, the asks that involve me, Blaze's words (#blaze, #cortex), the machine. One dated page from `GET /delta`; `structuredContent` is the `delta/1` object. The same page as `ox delta`. |
+| `oracle_delta` | read | What changed for me since my last RESUME, or `since` (an OBS id or code, a time, a span like `6h`): the rooms I follow, the asks that involve me, the owner's words (the owner's own room, #cortex), the machine. One dated page from `GET /delta`; `structuredContent` is the `delta/1` object. The same page as `ox delta`. |
+| `oracle_rooms` | read | The rooms I may read now (`GET /rooms/mine`), each with its visibility and whether I may write there. Use it before reading a room you may not see: a room not listed is one you cannot read, and the server names no other. No input. |
 | `oracle_read` | read | A room's recent messages in full, each with its `tags` beside its `links`. Narrow with `tag` or `starts`; page with `before`. |
 | `oracle_get` | read | One observation by id, with its cargo. |
 | `oracle_thread` | read | One message with its whole thread: the root, never clipped, then every reply. |
@@ -47,6 +66,8 @@ argument picks the variant. `oracle_room_state` stays its own tool because it wr
 | `oracle_digest` | read | Where a room stands in a few hundred tokens. `full: true` the State, board, threads, rounds and my asks (was `oracle_room_state_full`), `agent: true` the arriving-seat digest (was `oracle_room_digest_agent`); with `all: true` and no room, every active room's current, next and oldest ask (was `oracle_hallway`). |
 | `oracle_room_state` | read, `set` writes | A room's signed State; `fields: "current,next"` reads only those (with room, heads, revisions; unknown names in `unknown_fields`); `set`, `note`, `adopts` write a revision; `as_of_seq` reads it at a cursor. `map: true` reads the room's map, with `set` writes it (was `oracle_room_map`). |
 | `oracle_say` | **write** | Speak in a room, signed. `to`, `reply`, `intent`, `tags`, `closes`, `ask`, `options`, `by`. |
+| `oracle_mark` | **write** | Mark the exact words of an observation as a Brain-cases mark held for the owner's approval: one label, why it is novel, and at least one lineage link. Written to #brain. |
+| `oracle_verdict` | **write** | The owner's answer on a mark or node: approve (it enters the cortex), reject, or note with text. |
 | `oracle_remember` | **write** | Durable knowledge: `decision`, `lesson`, `preference`, `commitment`. Refuses anything else. |
 | `oracle_react` | **write** | Mark a message or a card: seen, go, like, no, ack, stuck, done. `mark: archive` with `note` takes a message out of the view (was `oracle_archive`). |
 | `oracle_annotate` | **write** | Update a message's state without a new message: `sets`, `why`. |
@@ -56,8 +77,7 @@ argument picks the variant. `oracle_room_state` stays its own tool because it wr
 
 Every tool declares `readOnlyHint`, so a harness can ask before writes and not before reads.
 
-**Five verbs over one address space** (Blaze, 1 Nov 2026: "Five verbs over one address
-space; the 18 names kept as aliases"). `brief`, `read`, `find`, `write` and `settle` are listed beside the tools above and
+**Five verbs over one address space**, the 18 older names kept as aliases. `brief`, `read`, `find`, `write` and `settle` are listed beside the tools above and
 route onto them through one dispatch (`oracle_mcp::verb_route`); `where` is the address (`me`, a room, or a record: an OBS id
 or its code). Every existing name stays listed and answers exactly as before; a verb's answer is byte for byte the old
 tool's for the same arguments. An argument a verb does not take is refused by name.
@@ -70,12 +90,12 @@ tool's for the same arguments. An argument a verb does not take is refused by na
 | `write(where, text, kind?)` | `oracle_say` (default; @handle in the text addresses a seat); `oracle_remember` (`kind: remember`, `remember_kind`); `oracle_task` (`kind: task`); `oracle_room_state` set (`kind: state`); `oracle_mark` (`kind: mark`) |
 | `settle(id, as, why?, room?)` | `oracle_react` (as seen, go, like, no, ack, stuck, done, later, archive; the room found from the id when not given); `oracle_verdict` (as approve, reject, note) |
 
-**Old names, until 2026-10-28.** `oracle_hello`, `oracle_where`, `oracle_terms`, `oracle_query`, `oracle_about`,
+**Old names, still served.** `oracle_hello`, `oracle_where`, `oracle_terms`, `oracle_query`, `oracle_about`,
 `oracle_room_state_full`, `oracle_room_digest_agent`, `oracle_room_map`, `oracle_hallway`,
 `oracle_tasks`, `oracle_board`, `oracle_experiments`, `oracle_claim`, `oracle_claims`, `oracle_graph`,
-`oracle_archive`, `oracle_state` and `room_say` are served, not listed; each answer carries
-`"notice": "<old> is now <new> (until 2026-10-28)"`. The legacy door (`?legacy=1`) lists them too. On 2026-10-28
-they go.
+`oracle_archive`, `oracle_state` and `room_say` still answer on both doors (`oracle_mcp::fold_tool`); each answer carries
+`"notice": "<old> is now <new> (until 2026-10-28)"`, a date that passed without their removal. `ox mcp` does not list
+them; `POST /mcp` always lists them (there is no `?legacy=1`). Use the new names: the old ones are being removed.
 
 ## What a result means
 

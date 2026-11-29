@@ -349,7 +349,8 @@ fn a_note_to_rocky_is_never_on_blazes_list_however_a_classifier_guesses() {
     for (id, extra) in [(&ask, "to=blaze"), (&note, "to=blaze")] {
         let tags = [format!("annotates:{id}"), "set:by=model".into(), "set:ask=act".into(), extra.replace("to=", "set:to=")];
         let t: Vec<&str> = tags.iter().map(String::as_str).collect();
-        try_write(&s, ("core", "bobby-core"), Kind::Annotate, "model reading", None, &t, HOUR).unwrap();
+        // A guess that makes an option-less act to the owner is now refused at the door (owner_options.rs); one way or the other it never reaches his list.
+        let _ = try_write(&s, ("core", "bobby-core"), Kind::Annotate, "model reading", None, &t, HOUR);
     }
     let blaze = asks_for(&s, "blaze", None, StateFilter::All, NOW).unwrap();
     assert!(blaze.waiting_on_me.is_empty(), "nothing names blaze: {:?}", ids(&blaze.waiting_on_me));
@@ -474,6 +475,57 @@ fn the_asks_cache_walks_once_per_change_and_never_outlives_its_windows() {
     assert_eq!(walks(&c).0, w + 1, "an answer is never older than MAX_AGE_MS, so ages and deadlines move on");
 }
 
+// A write that cannot touch a seat's asks leaves its kept answer standing (13 Nov 2026: any write anywhere used to force
+// a walk of 5 to 17 s, about 47 times in five minutes). What can touch it still forces the walk at once.
+#[test]
+fn the_asks_cache_survives_a_write_that_cannot_touch_the_seat() {
+    use oracle_server::asks::AsksCache;
+    use std::sync::atomic::Ordering::Relaxed;
+    let s = oracle();
+    say(&s, "room", "rocky", "can you check the export list?", &["to:dinesh", "ask:reply"], HOUR);
+    let c = AsksCache::default();
+    let walks = |c: &AsksCache| (c.walks.load(Relaxed), c.hits.load(Relaxed));
+    let direct = |at: i64| serde_json::to_value(asks_for(&s, "dinesh", None, StateFilter::All, at).unwrap()).unwrap();
+    let first = c.get(&s, "dinesh", None, StateFilter::All, NOW).unwrap();
+    assert_eq!(walks(&c), (1, 0));
+
+    say(&s, "elsewhere", "bobby-core", "the terrain pass is in", &[], 0);
+    say(&s, "elsewhere", "rocky", "thank you @bobby-core", &["to:bobby-core"], 0);
+    let same = c.get(&s, "dinesh", None, StateFilter::All, NOW + 50).unwrap();
+    assert_eq!(walks(&c), (1, 1), "talk in a room where the seat has no ask, not by it and not to it: no walk");
+    assert_eq!(*same, *first);
+    assert_eq!(*same, direct(NOW), "and the kept answer is still exactly what a walk gives");
+    c.get(&s, "dinesh", None, StateFilter::All, NOW + 60).unwrap();
+    assert_eq!(walks(&c), (1, 2), "the records already judged are not read again");
+
+    let to_him = say(&s, "elsewhere", "rocky", "dinesh, one for you", &["to:dinesh", "ask:reply"], 0);
+    let seen = c.get(&s, "dinesh", None, StateFilter::All, NOW + 100).unwrap();
+    assert_eq!(walks(&c).0, 2, "a record addressed to the seat forces the walk");
+    assert!(seen.to_string().contains(&to_him));
+
+    say(&s, "third", "dinesh", "noted", &[], 0);
+    c.get(&s, "dinesh", None, StateFilter::All, NOW + 200).unwrap();
+    assert_eq!(walks(&c).0, 3, "the seat's own write forces the walk (read your own writes)");
+
+    say(&s, "elsewhere", "bobby-core", "about that one", &[], 0);
+    c.get(&s, "dinesh", None, StateFilter::All, NOW + 300).unwrap();
+    assert_eq!(walks(&c).0, 4, "a write in a room where the seat now has an ask forces the walk");
+
+    say(&s, "fourth", "bobby-core", "ping @dinesh", &[], 0);
+    c.get(&s, "dinesh", None, StateFilter::All, NOW + 400).unwrap();
+    assert_eq!(walks(&c).0, 5, "naming the seat in the text forces the walk");
+
+    say(&s, "fifth", "bobby-core", "question, ask act: a person read it", &["annotates:OBS-fifth-x"], 0);
+    c.get(&s, "dinesh", None, StateFilter::All, NOW + 500).unwrap();
+    assert_eq!(walks(&c).0, 6, "an annotation can make an older message an ask: it forces the walk");
+
+    say(&s, "oracle", "blaze", "[Oracle aliases] dinesh-old → dinesh", &[], 0);
+    c.get(&s, "dinesh", None, StateFilter::All, NOW + 600).unwrap();
+    assert_eq!(walks(&c).0, 7, "a new alias table changes who a name stands for: it forces the walk");
+    c.get(&s, "dinesh", None, StateFilter::All, NOW + 700).unwrap();
+    assert_eq!(walks(&c).0, 7, "and with nothing new the answer is kept again");
+}
+
 #[test]
 fn the_same_question_asked_at_once_is_one_walk() {
     use oracle_server::asks::AsksCache;
@@ -520,7 +572,7 @@ fn an_ask_older_than_the_newest_page_of_its_tag_is_still_found_and_totals_are_wh
     let s = oracle();
     let old = say(&s, "core", "rocky", "@dinesh the oldest one: which port?", &["ask:act", "to:dinesh"], HOUR);
     for n in 0..620 {
-        say(&s, "core", "rocky", &format!("@blaze filler {n}"), &["ask:act", "to:blaze"], HOUR / 2 - n * 1000);
+        try_write(&s, ("core", "rocky"), Kind::Say, &format!("@blaze filler {n}"), Some(r#"{"options":["yes","no"]}"#), &["ask:act", "to:blaze"], HOUR / 2 - n * 1000).unwrap();
     }
     let d = asks_for(&s, "dinesh", None, StateFilter::Open, NOW).unwrap();
     assert!(ids(&d.waiting_on_me).contains(&old.as_str()), "an ask behind 620 newer ones of its tag is found");

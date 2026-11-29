@@ -4,7 +4,7 @@
 //! never the live store), read only, at one fixed now_ms. Cases: the named seats × {all, open, done} without a
 //! room, and the named seats × the named rooms × {all, open, done}. Per case both walks run once to warm the page
 //! cache, then once measured (reference, batched); the measured ledgers are printed per case and summed
-//! (Emmy: candidate reads, parent walk, member/resolver walk, judgement,
+//! (a seat: candidate reads, parent walk, member/resolver walk, judgement,
 //! serialization; indexing and row cloning apart from decoding).
 //! `cargo run --release --bin asks-phases -- <store.db> [seat,seat,...] [room,room,...]` (an empty rooms argument:
 //! no rooms). With `ASKS_PHASES_FIRST=1` each case runs reference then batched once and that first pass is what is
@@ -37,9 +37,13 @@ fn table(label: &str, r: &Phases, b: &Phases) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let path = args.get(1).expect("store path");
-    let list = |i: usize, default: &[&str]| -> Vec<String> { args.get(i).map(|s| s.split(',').map(str::to_string).collect()).unwrap_or_else(|| default.iter().map(|s| s.to_string()).collect()) };
-    let seats = list(2, &["blaze", "rocky", "emmy"]);
-    let rooms: Vec<String> = list(3, &["illuminati", "axxis", "dot-mail", "hustler", "dot-protocol", "oracle", "room"]).into_iter().filter(|r| !r.is_empty()).collect();
+    // Seats and rooms are named on the command line (comma separated); with none, the store's owner and every room.
+    let owner: Vec<String> = Store::open(path).ok().and_then(|s| s.owner_handle().ok().flatten()).into_iter().collect();
+    let seats = args.get(2).map(|s| s.split(',').map(str::to_string).collect()).unwrap_or(owner);
+    let rooms: Vec<String> = match args.get(3) {
+        Some(r) => r.split(',').map(str::to_string).filter(|r| !r.is_empty()).collect(),
+        None => Store::open(path).ok().and_then(|s| s.channels().ok()).unwrap_or_default().into_iter().map(|(c, _, _, _)| c).collect(),
+    };
     let first = std::env::var("ASKS_PHASES_FIRST").is_ok_and(|v| v == "1");
     let rounds: &[Walk] = if first { &[Walk::PerRoot, Walk::Batched] } else { &[Walk::PerRoot, Walk::Batched, Walk::PerRoot, Walk::Batched] };
     let s = Store::open(path).expect("open");

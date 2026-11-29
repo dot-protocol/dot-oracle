@@ -15,6 +15,7 @@ pub mod microdot;
 pub mod offline;
 /// Plan heads (docs/PLANS.md): shared by ox and oracle-mcp, so an MCP seat writes a plan exactly as `ox plan` does.
 pub mod plan;
+pub mod task;
 
 /// Accepted clock skew between a client and the server, and the replay window for nonces.
 pub const MAX_SKEW_MS: i64 = 5 * 60 * 1000;
@@ -49,7 +50,7 @@ pub enum Kind {
     State,
     /// Durable knowledge: a decision, lesson, preference or commitment.
     Memory,
-    /// A state update ON a message, not a message (Blaze, 2026-09-27): names its subject with one
+    /// A state update ON a message, not a message (the owner, 2026-09-27): names its subject with one
     /// `annotates:<id>` tag and says what it sets with `set:k=v` tags; the content is the why.
     /// Read back as the subject's derived fields and history, never listed as speech.
     Annotate,
@@ -96,7 +97,7 @@ pub struct Envelope {
 }
 
 /// Lowercase hex SHA-256: the one digest the protocol uses.
-/// A type address, `domain.form.topic` (Blaze, 31 Oct 2026: the record's name, judged by the writing seat, routed by
+/// A type address, `domain.form.topic` (the owner, 31 Oct 2026: the record's name, judged by the writing seat, routed by
 /// prefix): one to six dot-separated parts of lowercase letters, digits and dashes, each starting with a letter or digit,
 /// at most 120 characters in all. One part (`decision`) is the older single-word type and stays valid.
 pub fn type_addr_ok(addr: &str) -> bool {
@@ -232,7 +233,7 @@ impl Envelope {
         }
         // client_op is signed as a raw line and the tags are signed as one newline-joined digest, so a control
         // character in either would let two different envelopes sign the same bytes: ["a\nb"] and ["a", "b"] hashed
-        // alike (Ramanujan's N2 audit of 23de599). Refusing them keeps
+        // alike (a seat's N2 audit of 23de599). Refusing them keeps
         // signing_bytes injective without changing a byte of any envelope already stored (none holds one).
         if self.client_op.is_empty() || self.client_op.len() > 128 || self.client_op.chars().any(char::is_control) {
             return Err(ProtoError::Invalid("client_op"));
@@ -827,7 +828,7 @@ mod tests {
     }
 }
 
-/// The owner's local clock beside the Oracle clock (Blaze, 1 Nov 2026: "the Oracle needs a clock, a UTC clock plus a local
+/// The owner's local clock beside the Oracle clock (the owner, 1 Nov 2026: "the Oracle needs a clock, a UTC clock plus a local
 /// clock as well"). The offset is a setting, `±HH:MM` (ORACLE_LOCAL_OFFSET on the server), never a place: minutes east of
 /// UTC, or None when unset or malformed, so a reader is never shown a wrong local time.
 pub fn local_offset_minutes(setting: Option<&str>) -> Option<i32> {
